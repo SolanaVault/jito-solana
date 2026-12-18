@@ -1,4 +1,10 @@
-use {crate::banking_stage::scheduler_messages::MaxAge, solana_pubkey::Pubkey};
+use {
+    crate::banking_stage::{
+        scheduler_messages::MaxAge, transaction_scheduler::packing::WakeReason,
+    },
+    solana_pubkey::Pubkey,
+    std::time::Instant,
+};
 
 /// TransactionState is used to track the state of a transaction in the transaction scheduler
 /// and banking stage as a whole.
@@ -24,6 +30,13 @@ pub(crate) struct TransactionState<Tx> {
     cost: u64,
     /// Nonce address, if this is a validated nonce transaction.
     nonce_address: Option<Pubkey>,
+    /// Deferral provenance survives retries and disappears on eviction.
+    packing_deferrals: u8,
+    pub(crate) packing_wake_reason: Option<WakeReason>,
+    pub(crate) packing_lock_indexed: bool,
+    pub(crate) packing_parked: bool,
+    pub(crate) packing_nonce_dwell_in_hold: bool,
+    pub(crate) packing_nonce_dwell_until: Option<Instant>,
 }
 
 impl<Tx> TransactionState<Tx> {
@@ -36,6 +49,12 @@ impl<Tx> TransactionState<Tx> {
             arrival_order: 0,
             cost,
             nonce_address: None,
+            packing_deferrals: 0,
+            packing_wake_reason: None,
+            packing_lock_indexed: false,
+            packing_parked: false,
+            packing_nonce_dwell_in_hold: false,
+            packing_nonce_dwell_until: None,
         }
     }
 
@@ -57,6 +76,21 @@ impl<Tx> TransactionState<Tx> {
     /// Return the cost of the transaction.
     pub(crate) fn cost(&self) -> u64 {
         self.cost
+    }
+
+    /// A worker may currently own the transaction.
+    pub(crate) fn available_transaction(&self) -> Option<&Tx> {
+        self.transaction.as_ref()
+    }
+
+    pub(crate) fn max_age(&self) -> MaxAge {
+        self.max_age
+    }
+    pub(crate) fn packing_deferrals(&self) -> u8 {
+        self.packing_deferrals
+    }
+    pub(crate) fn note_packing_deferral(&mut self, reason: u8) {
+        self.packing_deferrals |= reason;
     }
 
     /// Return the nonce address of the transaction, if one exists.

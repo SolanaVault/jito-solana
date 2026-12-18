@@ -330,6 +330,9 @@ impl Consumer {
                             let Some(l_bundle_account_locker) = &l_bundle_account_locker else {
                                 return Ok(());
                             };
+                            if l_bundle_account_locker.contains_pending_tx(tx.message_hash()) {
+                                return Err(TransactionError::AccountInUse);
+                            }
                             let transactions_account_locks =
                                 TransactionAccountLocksIterator::new(tx)
                                     .accounts_with_is_writable();
@@ -2077,6 +2080,58 @@ mod tests {
         assert_eq!(
             result[0],
             CommitTransactionDetails::NotCommitted(TransactionError::AccountInUse)
+        );
+        assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), 0);
+    }
+
+    #[test]
+    fn test_process_and_record_transactions_with_pending_bundle_tx_hash() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_slow_genesis_config(10_000);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+
+        let transactions = sanitize_transactions(vec![system_transaction::transfer(
+            &mint_keypair,
+            &solana_pubkey::new_rand(),
+            1,
+            genesis_config.hash(),
+        )]);
+        let tx_hash = *transactions[0].message_hash();
+
+        let bundle_account_locker = BundleAccountLocker::default();
+        // Track hash only (no pre-locked accounts) to verify Consumer yields dual-submitted TPU copies.
+        bundle_account_locker.track_pending_tx_hashes([&tx_hash]);
+
+        let (record_sender, _record_receiver) = record_channels(false);
+        let recorder = TransactionRecorder::new(record_sender);
+        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
+        let committer = Committer::new(
+            None,
+            replay_vote_sender,
+            Some(Arc::new(PrioritizationFeeCache::new(0u64))),
+        );
+        let consumer = Consumer::new(committer, recorder, None);
+
+        let output = consumer.process_and_record_transactions_with_policy(
+            &bank,
+            &transactions,
+            Some(&bundle_account_locker),
+            false,
+        );
+        bundle_account_locker.untrack_pending_tx_hashes([&tx_hash]);
+
+        let result = output
+            .execute_and_commit_transactions_output
+            .commit_transactions_result
+            .unwrap();
+        assert_eq!(
+            result,
+            vec![CommitTransactionDetails::NotCommitted(
+                TransactionError::AccountInUse
+            )]
         );
         assert_eq!(bank.read_cost_tracker().unwrap().block_cost(), 0);
     }

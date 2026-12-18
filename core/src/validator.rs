@@ -227,6 +227,10 @@ pub enum BlockProductionMethod {
     CentralScheduler,
     #[default]
     CentralSchedulerGreedy,
+    /// Local deadline-aware fee selection, packing, and ordered cost admission.
+    CentralSchedulerPacking,
+    /// Local packing with experimental account-indexed lock wakeups.
+    CentralSchedulerPackingIndexed,
 }
 
 impl BlockProductionMethod {

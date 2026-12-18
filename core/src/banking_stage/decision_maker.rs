@@ -43,6 +43,17 @@ impl std::fmt::Debug for DecisionMaker {
 }
 
 impl DecisionMaker {
+    /// Release-specific recorder integration belongs to the packing adapter.
+    pub(crate) fn scheduling_deadline(&self, bank: &Bank, now: Instant) -> Instant {
+        super::transaction_scheduler::packing::compat::scheduling_deadline(
+            bank,
+            now,
+            &self.shared_leader_state,
+            &self.migration_status,
+            &self.alpenglow_slot_clock,
+        )
+    }
+
     pub fn new(
         shared_leader_state: SharedLeaderState,
         migration_status: Arc<MigrationStatus>,

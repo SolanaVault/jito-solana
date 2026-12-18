@@ -380,6 +380,9 @@ where
         cost_pacer: Option<&CostPacer>,
         now: &Instant,
     ) -> Result<usize, SchedulerError> {
+        if decision.bank().is_none() && !self.scheduler.has_in_flight_transactions() {
+            self.scheduler.clear_scheduling_context(&mut self.container);
+        }
         let scheduled = match decision {
             BufferedPacketsDecision::Consume(bank) => {
                 if !self.scheduling_enabled() {
@@ -405,7 +408,15 @@ where
                     }
                     return Ok(0);
                 }
-                let scheduling_budget = if self.bam_controller {
+                let manages_cost_budget = self.scheduler.manages_cost_budget();
+                if manages_cost_budget {
+                    self.scheduler.set_scheduling_context(
+                        bank,
+                        *now,
+                        self.decision_maker.scheduling_deadline(bank, *now),
+                    );
+                }
+                let scheduling_budget = if self.bam_controller || manages_cost_budget {
                     u64::MAX
                 } else {
                     cost_pacer
@@ -454,7 +465,9 @@ where
     /// arrivals that are at-or-below the current queue-min priority, i.e. no
     /// better than what the bounded scheduler candidate set would evict.
     fn update_scheduler_priority_floor(&mut self, num_dropped_on_capacity: usize) {
-        let buffer_size = self.container.buffer_size();
+        // Filtered duplicates can be reclaimed without displacing any ordinary
+        // work. They should not cause ingress to publish a priority floor.
+        let buffer_size = self.container.buffer_size() - self.container.processed_hold_count();
         let saturated = self
             .saturation_state
             .update(buffer_size, num_dropped_on_capacity);
@@ -587,9 +600,12 @@ where
         &mut self,
         decision: &BufferedPacketsDecision,
     ) -> Result<ReceivingStats, DisconnectedError> {
-        let decision = self.tpu_receive_decision(decision);
-        self.receive_and_buffer
-            .receive_and_buffer_packets(&mut self.container, decision)
+        let allow_idle_wait = self.can_idle_while_bam_schedules();
+        self.receive_and_buffer.receive_and_buffer_with_idle_wait(
+            &mut self.container,
+            decision,
+            allow_idle_wait,
+        )
     }
 
     fn drain_check_results(&mut self, decision: &BufferedPacketsDecision) -> ReceivingStats {
@@ -649,23 +665,13 @@ where
         self.bam_controller == bam_connected
     }
 
-    /// While BAM schedules, the TPU controller only buffers. `ForwardAndHold` buffers
-    /// the same way but blocks on an empty channel instead of spinning.
-    fn tpu_receive_decision<'a>(
-        &self,
-        decision: &'a BufferedPacketsDecision,
-    ) -> &'a BufferedPacketsDecision {
-        if !self.bam_controller
+    fn can_idle_while_bam_schedules(&self) -> bool {
+        // An unopened packing completion still holds bank capacity until this controller
+        // drains it. Keep polling during handoff so BAM can use the refunded capacity.
+        !self.bam_controller
             && !self.scheduling_enabled()
-            && matches!(
-                decision,
-                BufferedPacketsDecision::Consume(_) | BufferedPacketsDecision::Hold
-            )
-        {
-            &BufferedPacketsDecision::ForwardAndHold
-        } else {
-            decision
-        }
+            && !(self.scheduler.manages_cost_budget()
+                && self.scheduler.has_in_flight_transactions())
     }
 }
 
@@ -1107,6 +1113,7 @@ mod tests {
                     revert_on_error: false,
                     respond_with_extra_info: false,
                     admission: None,
+                    packing: None,
                 },
                 retryable_indexes: vec![],
                 extra_info: None,
@@ -1458,6 +1465,131 @@ mod tests {
         assert_eq!(message_hashes, vec![&tx1_hash]);
     }
 
+    #[test_case::test_case(false; "packing")]
+    #[test_case::test_case(true; "packing_indexed")]
+    fn test_packing_obeys_bam_ownership_and_does_not_refill_on_completion(indexed: bool) {
+        use crate::{
+            banking_stage::transaction_scheduler::packing::{PackingConfig, PackingScheduler},
+            bundle_stage::bundle_account_locker::BundleAccountLocker,
+        };
+        for fallback_state in [
+            BamConnectionState::Disconnected,
+            BamConnectionState::Connecting,
+            BamConnectionState::DrainingBlockEngine,
+            BamConnectionState::BlockEngineDrained,
+        ] {
+            let (mut frame, greedy) =
+                create_test_frame(1, test_create_transaction_view_receive_and_buffer);
+            let (senders, receivers) = create_channels(1);
+            let (finished_sender, finished_receiver) = bounded(1024);
+            frame.consume_work_receivers = receivers;
+            frame.finished_consume_work_sender = finished_sender;
+            let connection = Arc::new(AtomicU8::new(BamConnectionState::Connected as u8));
+            let mut packing = PackingScheduler::new(
+                senders,
+                finished_receiver,
+                PackingConfig {
+                    indexed_lock_wake: indexed,
+                    auction_interval: Duration::ZERO,
+                    // This assertion tests ownership on a single pass. Give it
+                    // time to extract its candidate on a loaded test host.
+                    planning_time: Duration::from_secs(10),
+                    ..PackingConfig::default()
+                },
+                None,
+                BundleAccountLocker::default(),
+            );
+            packing.enable_already_processed_filter(connection.clone());
+            let mut controller = SchedulerController::new(
+                0,
+                greedy.exit,
+                greedy.config,
+                greedy.decision_maker,
+                greedy.receive_and_buffer,
+                greedy.sharable_banks,
+                packing,
+                vec![],
+                Arc::new(SchedulerPriorityFloor::default()),
+                false,
+                connection.clone(),
+            );
+            frame.shared_leader_state.store(Arc::new(LeaderState::new(
+                Some(frame.bank.clone()),
+                frame.bank.tick_height(),
+                None,
+                None,
+            )));
+            let tx = create_and_fund_prioritized_transfer(
+                &frame.bank,
+                &frame.mint_keypair,
+                &Keypair::new(),
+                &Pubkey::new_unique(),
+                1,
+                1000,
+                frame.bank.last_blockhash(),
+            );
+            frame
+                .banking_packet_sender
+                .send(to_banking_packet_batch(&[tx]))
+                .unwrap();
+            let decision = controller.decision_maker.make_consume_or_forward_decision();
+            assert!(matches!(decision, BufferedPacketsDecision::Consume(_)));
+            test_receive_all(&mut controller, &decision);
+            assert_eq!(controller.container.queue_size(), 1);
+            assert_eq!(
+                controller
+                    .process_transactions(&decision, None, &Instant::now())
+                    .unwrap(),
+                0
+            );
+            assert!(frame.consume_work_receivers[0].is_empty());
+            assert_eq!(frame.bank.read_cost_tracker().unwrap().block_cost(), 0);
+
+            connection.store(fallback_state as u8, Ordering::Release);
+            assert_eq!(
+                controller
+                    .process_transactions(&decision, None, &Instant::now())
+                    .unwrap(),
+                1
+            );
+            let work = frame.consume_work_receivers[0].try_recv().unwrap();
+            assert!(work.packing.is_some());
+            assert!(work.admission.is_some());
+            // Unopened local work may drain normally during takeover. Its completion must
+            // release the old reservation without dispatching a replacement into BAM's bank.
+            connection.store(BamConnectionState::Connected as u8, Ordering::Release);
+            assert!(controller.container.is_empty());
+            assert!(frame.bank.read_cost_tracker().unwrap().block_cost() > 0);
+            frame
+                .finished_consume_work_sender
+                .send(FinishedConsumeWork {
+                    work,
+                    retryable_indexes: vec![RetryableIndex::new(0, true)],
+                    extra_info: None,
+                })
+                .unwrap();
+            assert!(!controller.can_idle_while_bam_schedules());
+            controller.receive_completed(&decision).unwrap();
+            assert_eq!(frame.bank.read_cost_tracker().unwrap().block_cost(), 0);
+            assert!(controller.can_idle_while_bam_schedules());
+            assert_eq!(
+                controller
+                    .process_transactions(&decision, None, &Instant::now())
+                    .unwrap(),
+                0
+            );
+            assert!(frame.consume_work_receivers[0].is_empty());
+            connection.store(fallback_state as u8, Ordering::Release);
+            assert_eq!(
+                controller
+                    .process_transactions(&decision, None, &Instant::now())
+                    .unwrap(),
+                1
+            );
+            drop(controller);
+        }
+    }
+
     #[test]
     fn test_bam_controller_handoff() {
         use crate::banking_stage::transaction_scheduler::{
@@ -1575,9 +1707,11 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(
-            consume_work_receiver.try_recv().unwrap().transactions.len(),
-            1
+        let bam_work = consume_work_receiver.try_recv().unwrap();
+        assert_eq!(bam_work.transactions.len(), 1);
+        assert!(
+            bam_work.packing.is_none(),
+            "BAM work must not invoke local packing hooks"
         );
 
         // A disconnect while leader drops queued batches and counts them as cleared.

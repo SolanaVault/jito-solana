@@ -56,6 +56,7 @@ mod bundle_consumer;
 mod bundle_storage;
 const MAX_BUNDLE_RETRY_DURATION: Duration = Duration::from_millis(40);
 const SLOT_BOUNDARY_CHECK_PERIOD: Duration = Duration::from_millis(10);
+const MAX_MID_CONSUME_DRAIN: usize = 64;
 
 // Stats emitted periodically
 pub struct BundleStageLoopMetrics {
@@ -371,7 +372,11 @@ impl BundleStage {
         cluster_info: Arc<ClusterInfo>,
     ) {
         let mut last_metrics_update = Instant::now();
-        let mut bundle_storage = BundleStorage::with_capacity(2_000);
+        let mut bundle_storage = BundleStorage::with_capacity_and_config(
+            2_000,
+            tip_manager.get_tip_accounts().iter().copied().collect(),
+            Some(bundle_account_locker.clone()),
+        );
 
         let mut bundle_stage_metrics = BundleStageLoopMetrics::default();
         let consume_worker_metrics = ConsumeWorkerMetrics::new();
@@ -389,7 +394,7 @@ impl BundleStage {
                     || last_metrics_update.elapsed() >= SLOT_BOUNDARY_CHECK_PERIOD)
             {
                 let (_, process_buffered_packets_time_us) =
-                    measure_us!(Self::process_buffered_bundles(
+                    measure_us!(Self::process_buffered_bundles_with_intake(
                         &mut decision_maker,
                         &consumer,
                         &mut bundle_storage,
@@ -399,7 +404,13 @@ impl BundleStage {
                         &block_builder_fee_info,
                         &tip_manager,
                         &cluster_info,
-                        &consume_worker_metrics
+                        &consume_worker_metrics,
+                        Some((
+                            &sharable_banks,
+                            &mut bundle_receiver,
+                            &blacklisted_accounts,
+                            &bam_enabled,
+                        )),
                     ));
                 bundle_stage_metrics.process_buffered_bundles_elapsed_us +=
                     process_buffered_packets_time_us;
@@ -413,6 +424,7 @@ impl BundleStage {
                 &mut bundle_storage,
                 &blacklisted_accounts,
                 &mut bundle_stage_metrics,
+                block_engine_processing,
             ) {
                 break;
             }
@@ -461,6 +473,7 @@ impl BundleStage {
         bundle_storage: &mut BundleStorage,
         blacklisted_accounts: &HashSet<Pubkey>,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
+        block_engine_processing: bool,
     ) -> Result<(), RecvTimeoutError> {
         let recv_timeout = if bundle_storage.unprocessed_bundles_len() > 0 {
             Duration::from_millis(0)
@@ -469,34 +482,94 @@ impl BundleStage {
         };
 
         let bundle = bundle_receiver.recv_timeout(recv_timeout)?;
+        if !block_engine_processing {
+            for bundle in std::iter::once(bundle).chain(bundle_receiver.try_iter()) {
+                bundle_stage_metrics.num_bundles_received += 1;
+                bundle_stage_metrics.num_packets_received += bundle.batch().len() as u64;
+                bundle_stage_metrics.num_bundles_cleared += 1;
+            }
+            return Ok(());
+        }
         let BankPair {
             root_bank,
             working_bank,
         } = sharable_banks.load();
         for bundle in std::iter::once(bundle).chain(bundle_receiver.try_iter()) {
-            let num_packets = bundle.batch().len();
-
-            bundle_stage_metrics.num_bundles_received += 1;
-            bundle_stage_metrics.num_packets_received += num_packets as u64;
-
-            match bundle_storage.insert_bundle(
+            Self::buffer_bundle(
                 bundle,
                 &root_bank,
                 &working_bank,
+                bundle_storage,
                 blacklisted_accounts,
-            ) {
-                Ok(_) => {
-                    bundle_stage_metrics.newly_buffered_bundles_count += 1;
-                }
-                Err(e) => {
-                    bundle_stage_metrics.increment_bundle_dropped_error(e);
-                }
-            }
+                bundle_stage_metrics,
+            );
         }
 
         Ok(())
     }
 
+    fn buffer_bundle(
+        bundle: VerifiedPacketBundle,
+        root_bank: &Bank,
+        working_bank: &Bank,
+        bundle_storage: &mut BundleStorage,
+        blacklisted_accounts: &HashSet<Pubkey>,
+        bundle_stage_metrics: &mut BundleStageLoopMetrics,
+    ) {
+        let num_packets = bundle.batch().len();
+
+        bundle_stage_metrics.num_bundles_received += 1;
+        bundle_stage_metrics.num_packets_received += num_packets as u64;
+
+        match bundle_storage.insert_bundle(bundle, root_bank, working_bank, blacklisted_accounts) {
+            Ok(_) => {
+                bundle_stage_metrics.newly_buffered_bundles_count += 1;
+            }
+            Err(e) => {
+                bundle_stage_metrics.increment_bundle_dropped_error(e);
+            }
+        }
+    }
+
+    fn drain_available_bundles(
+        sharable_banks: &SharableBanks,
+        bundle_receiver: &mut Receiver<VerifiedPacketBundle>,
+        bundle_storage: &mut BundleStorage,
+        blacklisted_accounts: &HashSet<Pubkey>,
+        bundle_stage_metrics: &mut BundleStageLoopMetrics,
+        max_bundles: usize,
+    ) {
+        let Ok(first) = bundle_receiver.try_recv() else {
+            return;
+        };
+        let BankPair {
+            root_bank,
+            working_bank,
+        } = sharable_banks.load();
+        Self::buffer_bundle(
+            first,
+            &root_bank,
+            &working_bank,
+            bundle_storage,
+            blacklisted_accounts,
+            bundle_stage_metrics,
+        );
+        for bundle in bundle_receiver
+            .try_iter()
+            .take(max_bundles.saturating_sub(1))
+        {
+            Self::buffer_bundle(
+                bundle,
+                &root_bank,
+                &working_bank,
+                bundle_storage,
+                blacklisted_accounts,
+                bundle_stage_metrics,
+            );
+        }
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn process_buffered_bundles(
         decision_maker: &mut DecisionMaker,
@@ -510,11 +583,45 @@ impl BundleStage {
         cluster_info: &Arc<ClusterInfo>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) {
+        Self::process_buffered_bundles_with_intake(
+            decision_maker,
+            consumer,
+            bundle_storage,
+            bundle_account_locker,
+            bundle_stage_metrics,
+            last_tip_update_bank_id,
+            block_builder_fee_info,
+            tip_manager,
+            cluster_info,
+            consume_worker_metrics,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn process_buffered_bundles_with_intake(
+        decision_maker: &mut DecisionMaker,
+        consumer: &BundleConsumer,
+        bundle_storage: &mut BundleStorage,
+        bundle_account_locker: &BundleAccountLocker,
+        bundle_stage_metrics: &mut BundleStageLoopMetrics,
+        last_tip_update_bank_id: &mut Option<BankId>,
+        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
+        tip_manager: &TipManager,
+        cluster_info: &Arc<ClusterInfo>,
+        consume_worker_metrics: &ConsumeWorkerMetrics,
+        intake: Option<(
+            &SharableBanks,
+            &mut Receiver<VerifiedPacketBundle>,
+            &HashSet<Pubkey>,
+            &AtomicU8,
+        )>,
+    ) {
         match decision_maker.make_atomic_consume_or_forward_decision() {
             // BufferedPacketsDecision::Consume means this leader is scheduled to be running at the moment.
             // Execute, record, and commit as many bundles possible given time, compute, and other constraints.
             BufferedPacketsDecision::Consume(bank) => {
-                Self::consume_bundles(
+                Self::consume_bundles_with_intake(
                     &bank,
                     bundle_storage,
                     bundle_account_locker,
@@ -525,6 +632,7 @@ impl BundleStage {
                     tip_manager,
                     cluster_info,
                     consume_worker_metrics,
+                    intake,
                 );
             }
             // BufferedPacketsDecision::Forward means the leader is slot is far away.
@@ -539,6 +647,7 @@ impl BundleStage {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn consume_bundles(
         bank: &Arc<Bank>,
@@ -552,9 +661,44 @@ impl BundleStage {
         cluster_info: &Arc<ClusterInfo>,
         consume_worker_metrics: &ConsumeWorkerMetrics,
     ) {
+        Self::consume_bundles_with_intake(
+            bank,
+            bundle_storage,
+            bundle_account_locker,
+            consumer,
+            bundle_stage_metrics,
+            last_tip_update_bank_id,
+            block_builder_fee_info,
+            tip_manager,
+            cluster_info,
+            consume_worker_metrics,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn consume_bundles_with_intake(
+        bank: &Arc<Bank>,
+        bundle_storage: &mut BundleStorage,
+        bundle_account_locker: &BundleAccountLocker,
+        consumer: &BundleConsumer,
+        bundle_stage_metrics: &mut BundleStageLoopMetrics,
+        last_tip_update_bank_id: &mut Option<BankId>,
+        block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
+        tip_manager: &TipManager,
+        cluster_info: &Arc<ClusterInfo>,
+        consume_worker_metrics: &ConsumeWorkerMetrics,
+        mut intake: Option<(
+            &SharableBanks,
+            &mut Receiver<VerifiedPacketBundle>,
+            &HashSet<Pubkey>,
+            &AtomicU8,
+        )>,
+    ) {
         const BUNDLE_WINDOW_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
-        let mut bundles = VecDeque::with_capacity(BUNDLE_WINDOW_SIZE.get());
+        let mut bundles: VecDeque<BundleStorageEntry> =
+            VecDeque::with_capacity(BUNDLE_WINDOW_SIZE.get());
 
         // Tip state lives in the bank, so a same-slot replacement bank needs its own upkeep.
         if *last_tip_update_bank_id != Some(bank.bank_id()) {
@@ -609,6 +753,36 @@ impl BundleStage {
         // - Any bundle that gets popped must be destoryed
         // - Any bundle that gets locked with the bundle account locker shall be destroyed
         loop {
+            if let Some((_, _, _, bam_enabled)) = intake.as_ref()
+                && bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8
+            {
+                while let Some(mut bundle) = bundles.pop_front() {
+                    let _ = bundle_account_locker.unlock_bundle_and_untrack_pending_tx_hashes(
+                        &bundle.transactions,
+                        bank,
+                        bundle.tracked_hashes(),
+                    );
+                    bundle.mark_hashes_untracked();
+                    bundle_storage.destroy_bundle(bundle);
+                    bundle_stage_metrics.num_bundles_cleared += 1;
+                }
+                break;
+            }
+
+            if !bank.is_complete()
+                && let Some((sharable_banks, bundle_receiver, blacklisted_accounts, _)) =
+                    intake.as_mut()
+            {
+                Self::drain_available_bundles(
+                    sharable_banks,
+                    bundle_receiver,
+                    bundle_storage,
+                    blacklisted_accounts,
+                    bundle_stage_metrics,
+                    MAX_MID_CONSUME_DRAIN,
+                );
+            }
+
             // Always ensure the window is filled with bundles, breaking out when the bundle deque is full or no more bundles are available to pop
             while bundles.len() < BUNDLE_WINDOW_SIZE.get() {
                 let Some(bundle) = bundle_storage.pop_bundle(bank.slot()) else {
@@ -627,25 +801,57 @@ impl BundleStage {
                 bundles.push_back(bundle);
             }
 
-            let Some(bundle) = bundles.pop_front() else {
+            let Some(best_idx) = bundles
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, bundle)| bundle.priority_key())
+                .map(|(idx, _)| idx)
+            else {
                 break;
             };
+            let mut bundle = bundles.remove(best_idx).unwrap();
             // `process_bundle` defers without executing once the bank completes; not a retry.
             let deferred = bank.is_complete();
             let result = Self::process_bundle(bank, &bundle, consumer, consume_worker_metrics);
-            let _ = bundle_account_locker.unlock_bundle(&bundle.transactions, bank);
             match result {
                 Ok(()) => {
+                    let _ = bundle_account_locker.unlock_bundle_and_untrack_pending_tx_hashes(
+                        &bundle.transactions,
+                        bank,
+                        bundle.tracked_hashes(),
+                    );
+                    bundle.mark_hashes_untracked();
                     bundle_stage_metrics.bundles_processed += 1;
                     bundle_storage.destroy_bundle(bundle);
                 }
                 Err(BundleExecutionError::ErrorRetryable) => {
+                    if deferred || bank.is_complete() {
+                        // Slot ended: keep hashes tracked across the slot handoff so TPU
+                        // yields when the next leader slot opens.
+                        let _ = bundle_account_locker.unlock_bundle(&bundle.transactions, bank);
+                    } else {
+                        // Cost/lock throttled mid-slot: this bundle will not run again until
+                        // the next slot, so release pending hashes now to avoid starving TPU
+                        // copies for the rest of this slot.
+                        let _ = bundle_account_locker.unlock_bundle_and_untrack_pending_tx_hashes(
+                            &bundle.transactions,
+                            bank,
+                            bundle.tracked_hashes(),
+                        );
+                        bundle.mark_hashes_untracked();
+                    }
                     if !deferred {
                         bundle_stage_metrics.bundles_retried += 1;
                     }
                     bundle_storage.retry_bundle(bundle);
                 }
                 Err(BundleExecutionError::ErrorNonRetryable) => {
+                    let _ = bundle_account_locker.unlock_bundle_and_untrack_pending_tx_hashes(
+                        &bundle.transactions,
+                        bank,
+                        bundle.tracked_hashes(),
+                    );
+                    bundle.mark_hashes_untracked();
                     bundle_stage_metrics.bundles_failed += 1;
                     bundle_storage.destroy_bundle(bundle);
                 }
@@ -1786,5 +1992,251 @@ mod tests {
         fixture.exit.store(true, Ordering::Relaxed);
         fixture.bundle_stage.join().unwrap();
         drop(fixture.bundle_sender);
+    }
+
+    #[test]
+    fn test_consume_bundles_drains_higher_tip_mid_loop_and_clears_pending_hashes() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100).genesis_config_info;
+        let (root, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
+        let tip_manager = TipManager::new(TipManagerConfig::default());
+        let tip_account = *tip_manager.get_tip_accounts().iter().next().unwrap();
+        let rent_exempt = root.get_minimum_balance_for_rent_exemption(0).max(1);
+        root.store_account(
+            &tip_account,
+            &solana_account::AccountSharedData::new(
+                rent_exempt,
+                0,
+                &solana_sdk_ids::system_program::id(),
+            ),
+        );
+        let locker = BundleAccountLocker::default();
+        let mut storage = BundleStorage::with_capacity_and_config(
+            20,
+            tip_manager.get_tip_accounts().iter().copied().collect(),
+            Some(locker.clone()),
+        );
+
+        let low_tip_tx = transfer(&mint_keypair, &tip_account, 1_000, root.last_blockhash());
+        let high_tip_tx = transfer(&mint_keypair, &tip_account, 500_000, root.last_blockhash());
+
+        // Low-tip bundle is already buffered; high-tip bundle is sitting in the channel.
+        storage
+            .insert_bundle(
+                VerifiedPacketBundle::new(PacketBatch::from(vec![
+                    BytesPacket::from_data(&low_tip_tx).unwrap(),
+                ])),
+                &root,
+                &root,
+                &HashSet::default(),
+            )
+            .unwrap();
+        let (tx_sender, mut tx_receiver) = unbounded();
+        tx_sender
+            .send(VerifiedPacketBundle::new(PacketBatch::from(vec![
+                BytesPacket::from_data(&high_tip_tx).unwrap(),
+            ])))
+            .unwrap();
+
+        let (record_sender, mut record_receiver) =
+            solana_poh::record_channels::record_channels(false);
+        record_receiver.restart(root.bank_id());
+        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
+        let consumer = BundleConsumer::new(
+            Committer::new(None, replay_vote_sender, None),
+            TransactionRecorder::new(record_sender),
+            None,
+        );
+        let identity = Arc::new(Keypair::new());
+        let cluster_info = Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&identity.pubkey(), timestamp()),
+            identity,
+            SocketAddrSpace::Unspecified,
+        ));
+        let mut metrics = BundleStageLoopMetrics::default();
+        let mut last_tip_update_bank_id = Some(root.bank_id());
+        let bam_enabled = AtomicU8::new(BamConnectionState::Disconnected as u8);
+        let blacklisted = HashSet::default();
+
+        let watch = locker.release_watch();
+        BundleStage::consume_bundles_with_intake(
+            &root,
+            &mut storage,
+            &locker,
+            &consumer,
+            &mut metrics,
+            &mut last_tip_update_bank_id,
+            &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
+            &tip_manager,
+            &cluster_info,
+            &ConsumeWorkerMetrics::new(),
+            Some((
+                &sharable_banks,
+                &mut tx_receiver,
+                &blacklisted,
+                &bam_enabled,
+            )),
+        );
+
+        assert_eq!(metrics.bundles_processed.0, 2);
+        assert!(locker.account_locks().pending_tx_hashes().is_empty());
+        assert_eq!(
+            watch.generation(),
+            2,
+            "each completed bundle must advance release watch once (atomic unlock + untrack)"
+        );
+
+        let mut recorded_sigs = Vec::new();
+        while let Ok(record) = record_receiver.try_recv() {
+            for tx in record.transactions {
+                recorded_sigs.push(tx.signatures[0]);
+            }
+        }
+        assert_eq!(
+            recorded_sigs,
+            vec![high_tip_tx.signatures[0], low_tip_tx.signatures[0]],
+            "higher-tip bundle drained mid-consume should execute ahead of lower-tip bundle"
+        );
+    }
+
+    #[test]
+    fn test_consume_bundles_mid_slot_retry_untracks_and_bam_draining_aborts_immediately() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100).genesis_config_info;
+        let (root, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let sharable_banks = bank_forks.read().unwrap().sharable_banks();
+        let tip_manager = TipManager::new(TipManagerConfig::default());
+        let locker = BundleAccountLocker::default();
+        let mut storage = BundleStorage::with_capacity_and_config(
+            20,
+            tip_manager.get_tip_accounts().iter().copied().collect(),
+            Some(locker.clone()),
+        );
+
+        let tx_retry = transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            10,
+            root.last_blockhash(),
+        );
+        storage
+            .insert_bundle(
+                VerifiedPacketBundle::new(PacketBatch::from(vec![
+                    BytesPacket::from_data(&tx_retry).unwrap(),
+                ])),
+                &root,
+                &root,
+                &HashSet::default(),
+            )
+            .unwrap();
+
+        // Force cost-model throttling mid-slot (`!root.is_complete()`).
+        root.write_cost_tracker().unwrap().set_limits(
+            solana_cost_model::cost_tracker::CostTrackerLimits::new(0, 0, 0),
+        );
+
+        let (record_sender, mut record_receiver) =
+            solana_poh::record_channels::record_channels(false);
+        record_receiver.restart(root.bank_id());
+        let (replay_vote_sender, _replay_vote_receiver) = unbounded();
+        let consumer = BundleConsumer::new(
+            Committer::new(None, replay_vote_sender, None),
+            TransactionRecorder::new(record_sender),
+            None,
+        );
+        let identity = Arc::new(Keypair::new());
+        let cluster_info = Arc::new(ClusterInfo::new(
+            ContactInfo::new_localhost(&identity.pubkey(), timestamp()),
+            identity,
+            SocketAddrSpace::Unspecified,
+        ));
+        let mut metrics = BundleStageLoopMetrics::default();
+        let mut last_tip_update_bank_id = Some(root.bank_id());
+        let bam_enabled = AtomicU8::new(BamConnectionState::Disconnected as u8);
+        let blacklisted = HashSet::default();
+        let (_tx_sender, mut tx_receiver) = unbounded();
+
+        BundleStage::consume_bundles_with_intake(
+            &root,
+            &mut storage,
+            &locker,
+            &consumer,
+            &mut metrics,
+            &mut last_tip_update_bank_id,
+            &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
+            &tip_manager,
+            &cluster_info,
+            &ConsumeWorkerMetrics::new(),
+            Some((
+                &sharable_banks,
+                &mut tx_receiver,
+                &blacklisted,
+                &bam_enabled,
+            )),
+        );
+
+        assert_eq!(metrics.bundles_retried.0, 1);
+        assert_eq!(storage.cost_model_buffered_bundles_len(), 1);
+        assert!(
+            locker.account_locks().pending_tx_hashes().is_empty(),
+            "mid-slot cost-throttled bundle must release pending_tx_hashes for remainder of slot"
+        );
+
+        // Now verify BAM takeover (`DrainingBlockEngine`) immediately aborts consume without
+        // executing buffered bundles.
+        let tx_bam = transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            20,
+            root.last_blockhash(),
+        );
+        storage
+            .insert_bundle(
+                VerifiedPacketBundle::new(PacketBatch::from(vec![
+                    BytesPacket::from_data(&tx_bam).unwrap(),
+                ])),
+                &root,
+                &root,
+                &HashSet::default(),
+            )
+            .unwrap();
+        root.write_cost_tracker().unwrap().set_limits_max();
+        bam_enabled.store(
+            BamConnectionState::DrainingBlockEngine as u8,
+            Ordering::Release,
+        );
+
+        BundleStage::consume_bundles_with_intake(
+            &root,
+            &mut storage,
+            &locker,
+            &consumer,
+            &mut metrics,
+            &mut last_tip_update_bank_id,
+            &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
+            &tip_manager,
+            &cluster_info,
+            &ConsumeWorkerMetrics::new(),
+            Some((
+                &sharable_banks,
+                &mut tx_receiver,
+                &blacklisted,
+                &bam_enabled,
+            )),
+        );
+
+        assert_eq!(metrics.bundles_processed.0, 0);
+        assert_eq!(storage.unprocessed_bundles_len(), 1);
+        assert!(locker.account_locks().read_locks().is_empty());
+        assert!(locker.account_locks().write_locks().is_empty());
+        assert_eq!(storage.clear(), 2);
+        assert!(locker.account_locks().pending_tx_hashes().is_empty());
     }
 }

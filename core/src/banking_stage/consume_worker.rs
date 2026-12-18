@@ -131,12 +131,31 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
             // A replacement Bank needs ordered admission again, through the scheduler.
             return self.retry(work).map(|()| ProcessingStatus::Processed);
         }
+        if work
+            .packing
+            .as_ref()
+            .is_some_and(|packing| packing.cold_trial_expired())
+        {
+            // Return this singleton unopened. The scheduler still owns its exact-bank refund.
+            return self
+                .retry_with_reason(
+                    work,
+                    NotCommittedReason::Error(
+                        solana_transaction_error::TransactionError::CommitCancelled,
+                    ),
+                )
+                .map(|()| ProcessingStatus::Processed);
+        }
 
         self.metrics
             .count_metrics
             .num_messages_processed
             .fetch_add(1, Ordering::Relaxed);
         let admission_results = work.admission.take().map(|(_, results)| results);
+        if let Some(packing) = work.packing.as_mut() {
+            // From here the Consumer owns settlement, including recording failures.
+            packing.start_execution();
+        }
         let output = self
             .consumer
             .process_and_record_aged_transactions_with_policy(
@@ -154,6 +173,9 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
                 work.revert_on_error,
                 admission_results,
             );
+        if let Some(packing) = work.packing.as_mut() {
+            packing.finish_execution(&output);
+        }
         self.metrics.update_for_consume(&output);
         self.metrics.has_data.store(true, Ordering::Relaxed);
 
@@ -184,6 +206,14 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
 
     /// Send transactions back to scheduler as retryable.
     fn retry(&self, work: ConsumeWork<Tx>) -> Result<(), ConsumeWorkerError<Tx>> {
+        self.retry_with_reason(work, NotCommittedReason::PohTimeout)
+    }
+
+    fn retry_with_reason(
+        &self,
+        work: ConsumeWork<Tx>,
+        reason: NotCommittedReason,
+    ) -> Result<(), ConsumeWorkerError<Tx>> {
         let retryable_indexes: Vec<_> = (0..work.transactions.len())
             .map(|index| RetryableIndex {
                 index,
@@ -195,17 +225,16 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
             .count_metrics
             .retryable_transaction_count
             .fetch_add(num_retryable, Ordering::Relaxed);
-        self.metrics
-            .count_metrics
-            .retryable_expired_bank_count
-            .fetch_add(num_retryable, Ordering::Relaxed);
+        if matches!(reason, NotCommittedReason::PohTimeout) {
+            self.metrics
+                .count_metrics
+                .retryable_expired_bank_count
+                .fetch_add(num_retryable, Ordering::Relaxed);
+        }
         self.metrics.has_data.store(true, Ordering::Relaxed);
-        let extra_info = work.respond_with_extra_info.then(|| {
-            vec![
-                TransactionResult::NotCommitted(NotCommittedReason::PohTimeout);
-                work.transactions.len()
-            ]
-        });
+        let extra_info = work
+            .respond_with_extra_info
+            .then(|| vec![TransactionResult::NotCommitted(reason); work.transactions.len()]);
         self.consumed_sender.send(FinishedConsumeWork {
             work,
             retryable_indexes,
@@ -2792,6 +2821,7 @@ mod tests {
             revert_on_error: false,
             respond_with_extra_info: complete_bank,
             admission,
+            packing: None,
         };
         consume_sender.send(work).unwrap();
         let consumed = consumed_receiver.recv().unwrap();
@@ -2852,6 +2882,7 @@ mod tests {
                     revert_on_error: false,
                     respond_with_extra_info: false,
                     admission: None,
+                    packing: None,
                 })
                 .unwrap();
         }
@@ -2914,6 +2945,7 @@ mod tests {
                 revert_on_error: false,
                 respond_with_extra_info: false,
                 admission: None,
+                packing: None,
             })
             .unwrap();
 
@@ -2980,6 +3012,7 @@ mod tests {
             revert_on_error: false,
             respond_with_extra_info: false,
             admission: None,
+            packing: None,
         };
         consume_sender.send(work).unwrap();
         let consumed = consumed_receiver.recv().unwrap();
@@ -2990,6 +3023,10 @@ mod tests {
 
         drop(test_frame);
         let _ = worker_thread.join().unwrap();
+    }
+
+    mod packing_tests {
+        include!("transaction_scheduler/packing/worker_tests.rs");
     }
 
     #[test]
@@ -3039,6 +3076,7 @@ mod tests {
                 revert_on_error: false,
                 respond_with_extra_info: false,
                 admission: None,
+                packing: None,
             })
             .unwrap();
 
@@ -3109,6 +3147,7 @@ mod tests {
                 revert_on_error: false,
                 respond_with_extra_info: false,
                 admission: None,
+                packing: None,
             })
             .unwrap();
 
@@ -3122,6 +3161,7 @@ mod tests {
                 revert_on_error: false,
                 respond_with_extra_info: false,
                 admission: None,
+                packing: None,
             })
             .unwrap();
         let consumed = consumed_receiver.recv().unwrap();
@@ -3268,6 +3308,7 @@ mod tests {
                 revert_on_error: false,
                 respond_with_extra_info: false,
                 admission: None,
+                packing: None,
             })
             .unwrap();
 

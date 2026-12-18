@@ -60,6 +60,7 @@ use {
     transaction_scheduler::{
         check_worker::spawn_check_workers,
         greedy_scheduler::{GreedyScheduler, GreedySchedulerConfig},
+        packing::{PackingConfig, PackingScheduler},
         receive_and_buffer::TransactionViewReceiveAndBuffer,
     },
     vote_worker::VoteWorker,
@@ -499,12 +500,20 @@ impl BankingStage {
                 block_production_method,
                 num_workers,
                 config,
-            } => match block_production_method {
-                BlockProductionMethod::CentralScheduler
-                | BlockProductionMethod::CentralSchedulerGreedy => {
-                    self.spawn_internal_central(num_workers, config)
-                }
-            },
+            } => {
+                let packing_config = match block_production_method {
+                    BlockProductionMethod::CentralScheduler
+                    | BlockProductionMethod::CentralSchedulerGreedy => None,
+                    BlockProductionMethod::CentralSchedulerPacking => {
+                        Some(PackingConfig::default())
+                    }
+                    BlockProductionMethod::CentralSchedulerPackingIndexed => Some(PackingConfig {
+                        indexed_lock_wake: true,
+                        ..PackingConfig::default()
+                    }),
+                };
+                self.spawn_internal_central(num_workers, config, packing_config)
+            }
             #[cfg(unix)]
             BankingControlMsg::External { session } => self.spawn_external(session),
         })?;
@@ -523,6 +532,7 @@ impl BankingStage {
         &self,
         num_workers: NonZeroUsize,
         scheduler_config: SchedulerConfig,
+        packing_config: Option<PackingConfig>,
     ) -> Result<Vec<JoinHandle<()>>, ()> {
         let bundle_account_locker = self.bundle_account_locker.clone();
         let filter_keys = self.filter_keys.clone();
@@ -540,7 +550,6 @@ impl BankingStage {
 
         // Setup receive & buffer.
         let sharable_banks = self.bank_forks.read().unwrap().sharable_banks();
-        let priority_floor = self.priority_floor.clone();
         let (check_work_sender, check_work_receiver) = bounded(CHANNEL_CAPACITY);
         let (check_result_sender, check_result_receiver) = bounded(CHANNEL_CAPACITY);
         let check_worker_handles = spawn_check_workers(
@@ -551,7 +560,7 @@ impl BankingStage {
             self.poh_recorder.read().unwrap().shared_leader_state(),
             self.filter_keys.clone(),
         );
-        let receive_and_buffer = TransactionViewReceiveAndBuffer::new(
+        let mut receive_and_buffer = TransactionViewReceiveAndBuffer::new(
             self.non_vote_receiver.clone(),
             check_work_sender,
             check_result_receiver,
@@ -618,52 +627,162 @@ impl BankingStage {
         let bam_decision_maker = decision_maker.clone();
         let bam_scheduler_enabled = bam_enabled.clone();
 
-        // Both block production methods currently route to the greedy scheduler.
-        let scheduler = GreedyScheduler::new(
-            work_senders,
-            finished_work_receiver,
-            GreedySchedulerConfig::default(),
-            bundle_account_locker.clone(),
-        );
-        let exit = exit.clone();
-        let shutdown_signal = self.banking_shutdown_signal.clone();
-        threads.push(
-            Builder::new()
-                .name("solBnkTxSched".to_string())
-                .spawn(move || {
-                    let mut scheduler_controller = SchedulerController::new(
-                        0,
-                        exit,
-                        scheduler_config,
-                        decision_maker,
-                        receive_and_buffer,
-                        sharable_banks,
-                        scheduler,
-                        worker_metrics,
-                        priority_floor,
-                        false,
-                        bam_enabled,
-                    );
+        #[allow(unused_macros)]
+        macro_rules! spawn_scheduler {
+            ($scheduler:ident) => {
+                let exit = exit.clone();
+                let shutdown_signal = self.banking_shutdown_signal.clone();
+                let decision_maker = decision_maker.clone();
+                let worker_metrics = worker_metrics.clone();
+                let bam_enabled = bam_enabled.clone();
+                let config_cloned = scheduler_config.clone();
+                let priority_floor = self.priority_floor.clone();
+                threads.push(
+                    Builder::new()
+                        .name("solBnkTxSched".to_string())
+                        .spawn(move || {
+                            let mut scheduler_controller = SchedulerController::new(
+                                0,
+                                exit,
+                                config_cloned,
+                                decision_maker,
+                                receive_and_buffer,
+                                sharable_banks,
+                                $scheduler,
+                                worker_metrics,
+                                priority_floor,
+                                false,
+                                bam_enabled,
+                            );
 
-                    match scheduler_controller.run() {
-                        Ok(_) => info!("Scheduler exiting without error"),
-                        Err(SchedulerError::DisconnectedRecvChannel(_)) => {
-                            info!("Upstream disconnected, shutting down banking");
+                            match scheduler_controller.run() {
+                                Ok(_) => info!("Scheduler exiting without error"),
+                                Err(SchedulerError::DisconnectedRecvChannel(_)) => {
+                                    info!("Upstream disconnected, shutting down banking");
 
-                            // NB: We must signal shutdown before dropping the scheduler
-                            //     controller, else, the workers may exit with an error and
-                            //     trigger a new spawn before we have a chance to issue the
-                            //     cancel.
-                            shutdown_signal.cancel();
-                            drop(scheduler_controller);
+                                    // NB: We must signal shutdown before dropping the scheduler
+                                    //     controller, else, the workers may exit with an error and
+                                    //     trigger a new spawn before we have a chance to issue the
+                                    //     cancel.
+                                    shutdown_signal.cancel();
+                                    drop(scheduler_controller);
+                                }
+                                Err(SchedulerError::DisconnectedSendChannel(_)) => {
+                                    warn!("Unexpected worker disconnect from scheduler")
+                                }
+                            }
+                        })
+                        .unwrap(),
+                );
+            };
+        }
+
+        if let Some(packing_config) = packing_config {
+            let indexed = packing_config.indexed_lock_wake;
+            let auction_interval_us = packing_config
+                .auction_interval
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let mut scheduler = PackingScheduler::new(
+                work_senders,
+                finished_work_receiver,
+                packing_config,
+                scheduler_config.scheduler_pacing.fill_time(),
+                bundle_account_locker.clone(),
+            );
+            scheduler.set_bam_state(bam_enabled.clone());
+            if std::env::var_os("SOLANA_PACKING_ALREADY_PROCESSED_FILTER")
+                .is_some_and(|value| value == "1")
+            {
+                scheduler.enable_already_processed_filter(bam_enabled.clone());
+            }
+            if indexed
+                && std::env::var_os("SOLANA_PACKING_AUCTION_BYPASS")
+                    .is_some_and(|value| value == "1")
+            {
+                let default_nonce_dwell_us =
+                    auction_interval_us.min(transaction_scheduler::packing::MAX_NONCE_DWELL_US);
+                let nonce_dwell_us = match std::env::var("SOLANA_PACKING_NONCE_DWELL_US") {
+                    Ok(raw) => match raw.parse::<u64>() {
+                        Ok(us) => us.min(transaction_scheduler::packing::MAX_NONCE_DWELL_US),
+                        Err(error) => {
+                            warn!(
+                                "Invalid SOLANA_PACKING_NONCE_DWELL_US={raw:?}: {error}; \
+                                 using {default_nonce_dwell_us}"
+                            );
+                            default_nonce_dwell_us
                         }
-                        Err(SchedulerError::DisconnectedSendChannel(_)) => {
-                            warn!("Unexpected worker disconnect from scheduler")
+                    },
+                    Err(_) => default_nonce_dwell_us,
+                };
+                let default_busy_coalesce_us =
+                    transaction_scheduler::packing::DEFAULT_BUSY_COALESCE_US
+                        .min(auction_interval_us);
+                let busy_coalesce_us = match std::env::var("SOLANA_PACKING_BUSY_COALESCE_US") {
+                    Ok(raw) => match raw.parse::<u64>() {
+                        Ok(us) => us.min(auction_interval_us),
+                        Err(error) => {
+                            warn!(
+                                "Invalid SOLANA_PACKING_BUSY_COALESCE_US={raw:?}: {error}; \
+                                 using {default_busy_coalesce_us}"
+                            );
+                            default_busy_coalesce_us
                         }
+                    },
+                    Err(_) => default_busy_coalesce_us,
+                };
+                let nonce_dwell = std::time::Duration::from_micros(nonce_dwell_us);
+                scheduler.enable_auction_bypass_with_options(
+                    bam_enabled.clone(),
+                    nonce_dwell,
+                    std::time::Duration::from_micros(busy_coalesce_us),
+                );
+                receive_and_buffer.enable_nonce_dwell(bam_enabled.clone(), nonce_dwell);
+                info!(
+                    "PACKING_AUCTION_BYPASS_CONFIG indexed=true \
+                     nonce_dwell_us={nonce_dwell_us} busy_coalesce_us={busy_coalesce_us}"
+                );
+            }
+            if indexed
+                && std::env::var_os("SOLANA_PACKING_REPLACE_PARKED_NONCE")
+                    .is_some_and(|value| value == "1")
+            {
+                receive_and_buffer.enable_replace_parked_nonce(bam_enabled.clone());
+                info!("PACKING_REPLACE_PARKED_NONCE_CONFIG indexed=true");
+            }
+            if indexed
+                && std::env::var_os("SOLANA_PACKING_CALIBRATED_COLD_MODEL")
+                    .is_some_and(|value| value == "1")
+            {
+                scheduler.enable_calibrated_cold_model(bam_enabled.clone());
+                info!("PACKING_CALIBRATED_COLD_MODEL_CONFIG indexed=true");
+            }
+            if let Some(value) = std::env::var_os("SOLANA_PACKING_FINAL_SLOT_COLD_ESTIMATOR") {
+                if value == "1" {
+                    scheduler.enable_final_slot_cold_estimator(bam_enabled.clone());
+                    if indexed {
+                        info!("PACKING_FINAL_SLOT_COLD_CONFIG mode=ab");
                     }
-                })
-                .unwrap(),
-        );
+                } else if value == "all" {
+                    scheduler.enable_final_slot_cold_estimator_with_mode(
+                        bam_enabled.clone(),
+                        transaction_scheduler::packing::cold_trial::ColdMode::AlwaysTreatment,
+                    );
+                    if indexed {
+                        info!("PACKING_FINAL_SLOT_COLD_CONFIG mode=all");
+                    }
+                }
+            }
+            spawn_scheduler!(scheduler);
+        } else {
+            let scheduler = GreedyScheduler::new(
+                work_senders,
+                finished_work_receiver,
+                GreedySchedulerConfig::default(),
+                bundle_account_locker.clone(),
+            );
+            spawn_scheduler!(scheduler);
+        }
 
         if let Some(bam_dependencies) = bam_dependencies {
             // Spawn BAM workers
@@ -1110,6 +1229,7 @@ mod tests {
             Transaction, sanitized::SanitizedTransaction, versioned::VersionedTransaction,
         },
         std::{assert_matches, sync::atomic::Ordering, thread::sleep, time::Instant},
+        test_case::test_case,
     };
 
     pub(crate) fn sanitize_transactions(
@@ -1120,8 +1240,9 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn test_banking_stage_shutdown1() {
+    #[test_case(BlockProductionMethod::CentralSchedulerGreedy; "greedy")]
+    #[test_case(BlockProductionMethod::CentralSchedulerPacking; "packing")]
+    fn test_banking_stage_shutdown1(method: BlockProductionMethod) {
         let genesis_config = create_genesis_config(2).genesis_config;
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
         let Channels {
@@ -1148,7 +1269,7 @@ mod tests {
         let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
 
         let banking_stage = BankingStage::new_num_threads(
-            BlockProductionMethod::CentralSchedulerGreedy,
+            method,
             poh_recorder,
             transaction_recorder,
             non_vote_receiver,
@@ -1266,8 +1387,10 @@ mod tests {
         assert_eq!(entries[entries.len() - 1].hash, bank.last_blockhash());
     }
 
-    #[test]
-    fn test_banking_stage_entries_only_central_scheduler() {
+    #[test_case(BlockProductionMethod::CentralSchedulerGreedy; "greedy")]
+    #[test_case(BlockProductionMethod::CentralSchedulerPacking; "packing")]
+    #[test_case(BlockProductionMethod::CentralSchedulerPackingIndexed; "packing_indexed")]
+    fn test_banking_stage_entries_only_central_scheduler(method: BlockProductionMethod) {
         agave_logger::setup();
         let GenesisConfigInfo {
             genesis_config,
@@ -1300,7 +1423,7 @@ mod tests {
         let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
 
         let banking_stage = BankingStage::new_num_threads(
-            BlockProductionMethod::CentralSchedulerGreedy,
+            method,
             poh_recorder.clone(),
             transaction_recorder,
             non_vote_receiver,
@@ -1403,8 +1526,9 @@ mod tests {
         drop(entry_receiver);
     }
 
-    #[test]
-    fn test_banking_stage_entryfication() {
+    #[test_case(BlockProductionMethod::CentralSchedulerGreedy; "greedy")]
+    #[test_case(BlockProductionMethod::CentralSchedulerPacking; "packing")]
+    fn test_banking_stage_entryfication(method: BlockProductionMethod) {
         agave_logger::setup();
         // In this attack we'll demonstrate that a verifier can interpret the ledger
         // differently if either the server doesn't signal the ledger to add an
@@ -1456,7 +1580,7 @@ mod tests {
                 entry_receiver,
             ) = create_test_recorder(bank.clone(), blockstore, None, None);
             let banking_stage = BankingStage::new_num_threads(
-                BlockProductionMethod::CentralSchedulerGreedy,
+                method,
                 poh_recorder,
                 transaction_recorder,
                 non_vote_receiver,
