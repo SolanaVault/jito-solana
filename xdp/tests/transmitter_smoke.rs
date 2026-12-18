@@ -3,7 +3,7 @@
 mod common;
 
 use {
-    agave_cpu_utils::cpu_affinity,
+    agave_cpu_utils::{cpu_affinity, set_cpu_affinity},
     agave_xdp::{
         gre::packet::GRE_HEADER_BASE_SIZE,
         netlink::{MacAddress, netlink_get_neighbors},
@@ -341,6 +341,51 @@ fn matching_ipv4_udp_payload(
     let payload_end = ihl.checked_add(udp_len).unwrap();
     let payload = &ip[payload_start..payload_end];
     (payload == expected.payload).then_some(payload_start..payload_end)
+}
+
+#[test]
+#[ignore = "requires root and network namespace privileges"]
+fn transmitter_join_completes_on_exit_signal_without_dropping_sender() {
+    let cpu_id = transmitter_cpu();
+
+    let _netns = common::NetNsGuard::new().expect("create network namespace");
+    let links = common::setup_veth_pair_with_tx_queue_count(1);
+    common::replace_neighbor(links.right_ip, links.right_mac, common::LEFT_IFACE);
+
+    let exit = Arc::new(AtomicBool::new(false));
+    let mut config = XdpConfig::new(
+        Some(common::LEFT_IFACE.to_string()),
+        vec![QueueCpuBinding {
+            queue: 0,
+            cpu: cpu_id,
+        }],
+        false,
+    );
+    config.tx_channel_cap = 16;
+
+    let (transmitter, sender) = TransmitterBuilder::new(config, Arc::clone(&exit))
+        .expect("build copy-mode transmitter")
+        .build();
+
+    // Regression test for a production shutdown hang: services hold XdpSender
+    // clones for their whole lifetime, so the exit flag alone must be enough
+    // for Transmitter::join to complete. The sender is intentionally kept
+    // alive until after join.
+    exit.store(true, Ordering::Relaxed);
+    let (done_sender, done_receiver) = std::sync::mpsc::channel();
+    let joiner = std::thread::spawn(move || {
+        let result = transmitter.join();
+        let _ = done_sender.send(());
+        result
+    });
+    done_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Transmitter::join must complete on exit signal while senders are alive");
+    joiner
+        .join()
+        .expect("joiner thread")
+        .expect("transmitter threads exited cleanly");
+    drop(sender);
 }
 
 #[test]
@@ -700,4 +745,211 @@ fn transmitter_sends_udp_payload_over_gre_tunnel_in_copy_mode() {
         )
         .expect("receive GRE-encapsulated UDP frame from AF_XDP transmitter");
     assert_eq!(received, payload.as_ref());
+}
+
+#[test]
+#[ignore = "requires root and network namespace privileges"]
+fn transmitter_duplicates_gre_payload_over_public_without_changing_udp_identity() {
+    let original_affinity = cpu_affinity(None).unwrap();
+    let cpu_id = transmitter_cpu();
+    let _netns = common::NetNsGuard::new().expect("create network namespace");
+    let links = common::setup_veth_pair_with_tx_queue_count(1);
+    common::replace_neighbor(links.right_ip, links.right_mac, common::LEFT_IFACE);
+    let gre = common::setup_gre_tunnel(&links);
+    common::add_route_to_dev_with_src("192.0.2.0/24", common::GRE_IFACE, gre.overlay_ip);
+    common::add_route("default", links.right_ip, common::LEFT_IFACE);
+
+    // Separate receivers avoid discarding one path's frame while waiting for the other.
+    let gre_receiver = PacketSocket::bind(links.right_if_index).unwrap();
+    let public_receiver = PacketSocket::bind(links.right_if_index).unwrap();
+    let exit = Arc::new(AtomicBool::new(false));
+    let config = XdpConfig::with_tx_channel_cap(
+        Some(common::LEFT_IFACE.to_string()),
+        vec![QueueCpuBinding {
+            queue: 0,
+            cpu: cpu_id,
+        }],
+        false,
+        TEST_TX_CHANNEL_CAP,
+    );
+    let (transmitter, sender) = TransmitterBuilder::new(config, Arc::clone(&exit))
+        .unwrap()
+        .build();
+    let transmitter = TransmitterGuard::new(transmitter, sender, exit);
+    let destination = Ipv4Addr::new(192, 0, 2, 99);
+    let src_port = 12_347;
+    let dst_port = 45_680;
+    let mut buf = [0u8; 2048];
+
+    // Opaque Initial-sized and data-sized payloads must take the same path. Duplication must
+    // not depend on having an established connection or recognizing a QUIC header.
+    for (enabled, first_byte, size) in [(false, 0xc0, 1200), (true, 0xc0, 1200), (true, 0x40, 80)] {
+        let payload = Bytes::from(vec![first_byte; size]);
+        transmitter
+            .sender()
+            .clone()
+            .with_public_duplication(enabled)
+            .try_send(
+                0,
+                BytesTxPacket::new(
+                    SocketAddrV4::new(links.left_ip, src_port),
+                    SocketAddr::from((destination, dst_port)),
+                    None,
+                    payload.clone(),
+                ),
+            )
+            .unwrap();
+        gre_receiver
+            .recv_matching_gre_udp(
+                &mut buf,
+                &ExpectedGreUdpPacket {
+                    outer_src_mac: links.left_mac,
+                    outer_dst_mac: links.right_mac,
+                    outer_src_ip: gre.local_ip,
+                    outer_dst_ip: gre.remote_ip,
+                    inner_src_ip: gre.overlay_ip,
+                    inner_dst_ip: destination,
+                    src_port,
+                    dst_port,
+                    payload: &payload,
+                },
+                Duration::from_secs(3),
+            )
+            .expect("normal GRE copy must still be sent");
+        let public = public_receiver.recv_matching_udp(
+            &mut buf,
+            &ExpectedUdpPacket {
+                src_mac: links.left_mac,
+                dst_mac: links.right_mac,
+                // The GRE route's preferred source differs from the socket's source above.
+                src_ip: gre.overlay_ip,
+                dst_ip: destination,
+                src_port,
+                dst_port,
+                payload: &payload,
+            },
+            Duration::from_millis(300),
+        );
+        if enabled {
+            assert_eq!(public.unwrap(), payload.as_ref());
+        } else {
+            assert_eq!(public.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+
+    // A destination already on the public path must not receive a second copy.
+    let payload = Bytes::from_static(b"already-public");
+    transmitter
+        .sender()
+        .clone()
+        .with_public_duplication(true)
+        .try_send(
+            0,
+            BytesTxPacket::new(
+                SocketAddrV4::new(links.left_ip, src_port),
+                SocketAddr::from((links.right_ip, dst_port)),
+                None,
+                payload.clone(),
+            ),
+        )
+        .unwrap();
+    let expected = ExpectedUdpPacket {
+        src_mac: links.left_mac,
+        dst_mac: links.right_mac,
+        src_ip: links.left_ip,
+        dst_ip: links.right_ip,
+        src_port,
+        dst_port,
+        payload: &payload,
+    };
+    public_receiver
+        .recv_matching_udp(&mut buf, &expected, Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(
+        public_receiver
+            .recv_matching_udp(&mut buf, &expected, Duration::from_millis(300))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    drop(transmitter);
+    set_cpu_affinity(None, original_affinity).unwrap();
+}
+
+#[test]
+#[ignore = "requires root and network namespace privileges"]
+fn transmitter_keeps_gre_working_without_a_public_route() {
+    assert_gre_send_with_unavailable_public(None);
+}
+
+#[test]
+#[ignore = "requires root and network namespace privileges"]
+fn transmitter_keeps_gre_working_without_a_public_neighbor() {
+    assert_gre_send_with_unavailable_public(Some(Ipv4Addr::new(10, 0, 0, 99)));
+}
+
+fn assert_gre_send_with_unavailable_public(public_gateway: Option<Ipv4Addr>) {
+    let original_affinity = cpu_affinity(None).unwrap();
+    let cpu_id = transmitter_cpu();
+    let _netns = common::NetNsGuard::new().expect("create network namespace");
+    let links = common::setup_veth_pair_with_tx_queue_count(1);
+    common::replace_neighbor(links.right_ip, links.right_mac, common::LEFT_IFACE);
+    let gre = common::setup_gre_tunnel(&links);
+    common::add_route_to_dev_with_src("192.0.2.0/24", common::GRE_IFACE, gre.overlay_ip);
+    if let Some(gateway) = public_gateway {
+        common::add_route("default", gateway, common::LEFT_IFACE);
+    }
+    let receiver = PacketSocket::bind(links.right_if_index).unwrap();
+    let exit = Arc::new(AtomicBool::new(false));
+    let config = XdpConfig::with_tx_channel_cap(
+        Some(common::LEFT_IFACE.to_string()),
+        vec![QueueCpuBinding {
+            queue: 0,
+            cpu: cpu_id,
+        }],
+        false,
+        TEST_TX_CHANNEL_CAP,
+    );
+    let (transmitter, sender) = TransmitterBuilder::new(config, Arc::clone(&exit))
+        .unwrap()
+        .build();
+    let transmitter = TransmitterGuard::new(transmitter, sender, exit);
+    let destination = Ipv4Addr::new(192, 0, 2, 99);
+    let payload = Bytes::from(vec![0xc0; 1200]);
+    let src_port = 12_348;
+    let dst_port = 45_681;
+    transmitter
+        .sender()
+        .clone()
+        .with_public_duplication(true)
+        .try_send(
+            0,
+            BytesTxPacket::new(
+                SocketAddrV4::new(links.left_ip, src_port),
+                SocketAddr::from((destination, dst_port)),
+                None,
+                payload.clone(),
+            ),
+        )
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    receiver
+        .recv_matching_gre_udp(
+            &mut buf,
+            &ExpectedGreUdpPacket {
+                outer_src_mac: links.left_mac,
+                outer_dst_mac: links.right_mac,
+                outer_src_ip: gre.local_ip,
+                outer_dst_ip: gre.remote_ip,
+                inner_src_ip: gre.overlay_ip,
+                inner_dst_ip: destination,
+                src_port,
+                dst_port,
+                payload: &payload,
+            },
+            Duration::from_secs(3),
+        )
+        .expect("an unavailable public copy must not prevent the normal GRE send");
+    drop(transmitter);
+    set_cpu_affinity(None, original_affinity).unwrap();
 }

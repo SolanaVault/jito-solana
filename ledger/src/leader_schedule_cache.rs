@@ -68,6 +68,11 @@ impl LeaderScheduleCache {
         self.max_schedules.0
     }
 
+    /// The epoch schedule is fixed by genesis and does not require retaining a bank.
+    pub fn epoch_schedule(&self) -> &EpochSchedule {
+        &self.epoch_schedule
+    }
+
     pub fn set_root(&self, root_bank: &Bank) {
         let new_max_epoch = self
             .epoch_schedule

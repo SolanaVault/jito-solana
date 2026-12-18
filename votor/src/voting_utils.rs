@@ -29,6 +29,7 @@ use {
     std::{
         collections::{HashMap, hash_map::Entry},
         sync::{Arc, RwLock},
+        time::Instant,
     },
     thiserror::Error,
 };
@@ -289,6 +290,7 @@ pub(crate) fn insert_vote_and_create_bls_message(
     vote: Vote,
     context: &mut VotingContext,
 ) -> Result<Option<BLSOp>, VoteError> {
+    let created_at = Instant::now();
     // Update and save the vote history
     context.vote_history.add_vote(vote);
 
@@ -306,6 +308,8 @@ pub(crate) fn insert_vote_and_create_bls_message(
 
     // Return vote for sending
     Ok(Some(BLSOp::PushVote {
+        created_at,
+        identity: context.identity_keypair.pubkey(),
         vote: Arc::new(vote_msg),
     }))
 }
@@ -498,7 +502,7 @@ mod tests {
             &my_bls_keypair,
             &voting_context.sharable_banks.root(),
         );
-        if let BLSOp::PushVote { vote } = result {
+        if let BLSOp::PushVote { vote, .. } = result {
             let msg = Arc::unwrap_or_clone(vote);
             assert_eq!(msg, expected_message);
         } else {

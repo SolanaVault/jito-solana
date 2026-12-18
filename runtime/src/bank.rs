@@ -159,8 +159,8 @@ use {
     solana_program_runtime::{
         invoke_context::BuiltinFunctionRegisterer,
         loaded_programs::{
-            EpochBoundaryPreparation, MAX_LOADED_ENTRY_COUNT, ProgramCacheForTxBatch,
-            ProgramRuntimeEnvironment, ProgramRuntimeEnvironments,
+            EpochBoundaryPreparation, ProgramCacheForTxBatch, ProgramRuntimeEnvironment,
+            ProgramRuntimeEnvironments,
         },
         program_cache_entry::{DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry},
     },
@@ -1754,10 +1754,11 @@ impl Bank {
     fn in_ebpp_recompilation_window(&self) -> bool {
         let (_epoch, slot_index) = self.epoch_schedule.get_epoch_and_slot_index(self.slot);
         let slots_in_epoch = self.epoch_schedule.get_slots_in_epoch(self.epoch);
-        let slots_in_recompilation_phase = (MAX_LOADED_ENTRY_COUNT as u64)
-            .min(slots_in_epoch)
-            .checked_div(2)
-            .unwrap();
+        let slots_in_recompilation_phase =
+            (solana_program_runtime::loaded_programs::max_loaded_entry_count_from_env() as u64)
+                .min(slots_in_epoch)
+                .checked_div(2)
+                .unwrap();
         slot_index.saturating_add(slots_in_recompilation_phase) >= slots_in_epoch
     }
 

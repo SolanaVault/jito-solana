@@ -108,6 +108,17 @@ struct RetransmitStats {
     num_nodes: usize,
     num_addrs_failed: usize,
     num_shreds_dropped_xdp_full: usize,
+    num_external_shred_receiver_shreds: usize,
+    num_external_shred_receiver_addrs: usize,
+    num_external_shred_receiver_udp_shreds: usize,
+    num_external_shred_receiver_udp_addrs: usize,
+    num_external_shred_receiver_udp_failed: usize,
+    num_external_shred_receiver_udp_loopback_shreds: usize,
+    num_external_shred_receiver_udp_loopback_addrs: usize,
+    num_external_shred_receiver_udp_loopback_failed: usize,
+    num_external_shred_receiver_xdp_shreds: usize,
+    num_external_shred_receiver_xdp_addrs: usize,
+    num_external_shred_receiver_xdp_dropped_xdp_full: usize,
     num_loopback_errs: usize,
     num_shreds: usize,
     num_shreds_skipped: usize,
@@ -181,6 +192,17 @@ impl RetransmitStats {
                 self.num_shreds_dropped_xdp_full,
                 i64
             ),
+            ("num_external_shred_receiver_shreds", self.num_external_shred_receiver_shreds, i64),
+            ("num_external_shred_receiver_addrs", self.num_external_shred_receiver_addrs, i64),
+            ("num_external_shred_receiver_udp_shreds", self.num_external_shred_receiver_udp_shreds, i64),
+            ("num_external_shred_receiver_udp_addrs", self.num_external_shred_receiver_udp_addrs, i64),
+            ("num_external_shred_receiver_udp_failed", self.num_external_shred_receiver_udp_failed, i64),
+            ("num_external_shred_receiver_udp_loopback_shreds", self.num_external_shred_receiver_udp_loopback_shreds, i64),
+            ("num_external_shred_receiver_udp_loopback_addrs", self.num_external_shred_receiver_udp_loopback_addrs, i64),
+            ("num_external_shred_receiver_udp_loopback_failed", self.num_external_shred_receiver_udp_loopback_failed, i64),
+            ("num_external_shred_receiver_xdp_shreds", self.num_external_shred_receiver_xdp_shreds, i64),
+            ("num_external_shred_receiver_xdp_addrs", self.num_external_shred_receiver_xdp_addrs, i64),
+            ("num_external_shred_receiver_xdp_dropped_xdp_full", self.num_external_shred_receiver_xdp_dropped_xdp_full, i64),
             ("num_loopback_errs", self.num_loopback_errs, i64),
             ("num_shreds", self.num_shreds, i64),
             ("num_shreds_skipped", self.num_shreds_skipped, i64),
@@ -264,6 +286,17 @@ struct BatchStats {
     num_nodes: usize,
     num_addrs_failed: usize,
     num_shreds_dropped_xdp_full: usize,
+    num_external_shred_receiver_shreds: usize,
+    num_external_shred_receiver_addrs: usize,
+    num_external_shred_receiver_udp_shreds: usize,
+    num_external_shred_receiver_udp_addrs: usize,
+    num_external_shred_receiver_udp_failed: usize,
+    num_external_shred_receiver_udp_loopback_shreds: usize,
+    num_external_shred_receiver_udp_loopback_addrs: usize,
+    num_external_shred_receiver_udp_loopback_failed: usize,
+    num_external_shred_receiver_xdp_shreds: usize,
+    num_external_shred_receiver_xdp_addrs: usize,
+    num_external_shred_receiver_xdp_dropped_xdp_full: usize,
     num_loopback_errs: usize,
     num_shreds_skipped: usize,
     retransmit_total: u64,
@@ -271,6 +304,38 @@ struct BatchStats {
 }
 
 impl BatchStats {
+    #[inline]
+    fn record_external_shred_receivers(&mut self, num_addrs: usize) {
+        if num_addrs == 0 {
+            return;
+        }
+        self.num_external_shred_receiver_shreds += 1;
+        self.num_external_shred_receiver_addrs += num_addrs;
+    }
+
+    #[inline]
+    fn record_external_shred_receiver_udp(&mut self, addrs: &[SocketAddr]) {
+        if addrs.is_empty() {
+            return;
+        }
+        self.num_external_shred_receiver_udp_shreds += 1;
+        self.num_external_shred_receiver_udp_addrs += addrs.len();
+        let num_loopback_addrs = addrs.iter().filter(|addr| addr.ip().is_loopback()).count();
+        if num_loopback_addrs != 0 {
+            self.num_external_shred_receiver_udp_loopback_shreds += 1;
+            self.num_external_shred_receiver_udp_loopback_addrs += num_loopback_addrs;
+        }
+    }
+
+    #[inline]
+    fn record_external_shred_receiver_xdp(&mut self, num_addrs: usize) {
+        if num_addrs == 0 {
+            return;
+        }
+        self.num_external_shred_receiver_xdp_shreds += 1;
+        self.num_external_shred_receiver_xdp_addrs += num_addrs;
+    }
+
     fn record_slot_stats(&mut self, shred_stats: RetransmitShredOutput) {
         let now = timestamp();
         let slot = shred_stats.shred.slot();
@@ -536,22 +601,55 @@ fn retransmit_shred(
             external_addrs.push(addr);
         }
     }
+    if !external_addrs.is_empty() {
+        stats.record_external_shred_receivers(external_addrs.len());
+    }
     let num_addrs = turbine_addrs.len();
     let num_nodes = match socket {
         RetransmitSocket::Xdp(sender) => {
             let mut sent = num_addrs;
+            let (udp_external_addrs, xdp_external_addrs) = if external_addrs.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                split_loopback_addrs(external_addrs.iter().copied())
+            };
+            if !udp_external_addrs.is_empty() {
+                stats.record_external_shred_receiver_udp(&udp_external_addrs);
+            }
+            let num_xdp_external_addrs = xdp_external_addrs.len();
+            if num_xdp_external_addrs != 0 {
+                stats.record_external_shred_receiver_xdp(num_xdp_external_addrs);
+            }
             let mut send_addrs =
-                Vec::with_capacity(turbine_addrs.len().saturating_add(external_addrs.len()));
+                Vec::with_capacity(turbine_addrs.len().saturating_add(xdp_external_addrs.len()));
             send_addrs.extend(turbine_addrs.iter().copied());
-            send_addrs.extend(external_addrs.iter().copied());
-            if !send_addrs.is_empty()
-                && let Err(e) =
+            send_addrs.extend(xdp_external_addrs);
+            if !send_addrs.is_empty() {
+                if let Err(e) =
                     sender.try_send(key.index() as usize, send_addrs, shred.bytes.clone())
-            {
-                // External shred receivers are intentionally not included in retransmit stats.
-                log::warn!("xdp channel full: {e:?}");
-                stats.num_shreds_dropped_xdp_full += num_addrs;
-                sent = 0;
+                {
+                    // External shred receivers are intentionally not included in retransmit stats.
+                    log::warn!("xdp channel full: {e:?}");
+                    stats.num_shreds_dropped_xdp_full += num_addrs;
+                    stats.num_external_shred_receiver_xdp_dropped_xdp_full +=
+                        num_xdp_external_addrs;
+                    sent = 0;
+                }
+            }
+            if !udp_external_addrs.is_empty() {
+                if let Err(SendPktsError::IoError(ioerr)) =
+                    multi_target_send(external_sender_socket, &shred, &udp_external_addrs)
+                {
+                    // The new send API reports fatal socket failures without a packet count.
+                    let num_failed = 1;
+                    stats.num_external_shred_receiver_udp_failed += num_failed;
+                    stats.num_external_shred_receiver_udp_loopback_failed += num_failed;
+                    warn!(
+                        "retransmit_to loopback external multi_target_send error: {ioerr:?}, \
+                         {num_failed}/{} packets failed",
+                        udp_external_addrs.len()
+                    );
+                }
             }
             sent
         }
@@ -571,14 +669,23 @@ fn retransmit_shred(
                     }
                 }
             };
-            if !external_addrs.is_empty()
-                && let Err(SendPktsError::IoError(ioerr)) =
+            if !external_addrs.is_empty() {
+                stats.record_external_shred_receiver_udp(&external_addrs);
+                if let Err(SendPktsError::IoError(ioerr)) =
                     multi_target_send(external_sender_socket, &shred, &external_addrs)
-            {
-                warn!(
-                    "retransmit_to external multi_target_send error: {ioerr:?}, {} destinations",
-                    external_addrs.len()
-                );
+                {
+                    // The new send API reports fatal socket failures without a packet count.
+                    let num_failed = 1;
+                    stats.num_external_shred_receiver_udp_failed += num_failed;
+                    if external_addrs.iter().all(|addr| addr.ip().is_loopback()) {
+                        stats.num_external_shred_receiver_udp_loopback_failed += num_failed;
+                    }
+                    warn!(
+                        "retransmit_to external multi_target_send error: {ioerr:?}, \
+                         {num_failed}/{} packets failed",
+                        external_addrs.len()
+                    );
+                }
             }
             sent
         }
@@ -593,6 +700,21 @@ fn retransmit_shred(
         root_distance,
         num_nodes,
     })
+}
+
+fn split_loopback_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let mut loopback_addrs = Vec::new();
+    let mut non_loopback_addrs = Vec::new();
+    for addr in addrs {
+        if addr.ip().is_loopback() {
+            loopback_addrs.push(addr);
+        } else {
+            non_loopback_addrs.push(addr);
+        }
+    }
+    (loopback_addrs, non_loopback_addrs)
 }
 
 #[allow(clippy::type_complexity)]
@@ -830,6 +952,17 @@ impl RetransmitStats {
             num_nodes: 0usize,
             num_addrs_failed: 0usize,
             num_shreds_dropped_xdp_full: 0usize,
+            num_external_shred_receiver_shreds: 0,
+            num_external_shred_receiver_addrs: 0,
+            num_external_shred_receiver_udp_shreds: 0,
+            num_external_shred_receiver_udp_addrs: 0,
+            num_external_shred_receiver_udp_failed: 0,
+            num_external_shred_receiver_udp_loopback_shreds: 0,
+            num_external_shred_receiver_udp_loopback_addrs: 0,
+            num_external_shred_receiver_udp_loopback_failed: 0,
+            num_external_shred_receiver_xdp_shreds: 0,
+            num_external_shred_receiver_xdp_addrs: 0,
+            num_external_shred_receiver_xdp_dropped_xdp_full: 0,
             num_loopback_errs: 0usize,
             num_shreds: 0usize,
             num_shreds_skipped: 0usize,
@@ -892,6 +1025,26 @@ impl RetransmitStats {
         self.num_nodes += job_stats.num_nodes;
         self.num_addrs_failed += job_stats.num_addrs_failed;
         self.num_shreds_dropped_xdp_full += job_stats.num_shreds_dropped_xdp_full;
+        self.num_external_shred_receiver_shreds += job_stats.num_external_shred_receiver_shreds;
+        self.num_external_shred_receiver_addrs += job_stats.num_external_shred_receiver_addrs;
+        self.num_external_shred_receiver_udp_shreds +=
+            job_stats.num_external_shred_receiver_udp_shreds;
+        self.num_external_shred_receiver_udp_addrs +=
+            job_stats.num_external_shred_receiver_udp_addrs;
+        self.num_external_shred_receiver_udp_failed +=
+            job_stats.num_external_shred_receiver_udp_failed;
+        self.num_external_shred_receiver_udp_loopback_shreds +=
+            job_stats.num_external_shred_receiver_udp_loopback_shreds;
+        self.num_external_shred_receiver_udp_loopback_addrs +=
+            job_stats.num_external_shred_receiver_udp_loopback_addrs;
+        self.num_external_shred_receiver_udp_loopback_failed +=
+            job_stats.num_external_shred_receiver_udp_loopback_failed;
+        self.num_external_shred_receiver_xdp_shreds +=
+            job_stats.num_external_shred_receiver_xdp_shreds;
+        self.num_external_shred_receiver_xdp_addrs +=
+            job_stats.num_external_shred_receiver_xdp_addrs;
+        self.num_external_shred_receiver_xdp_dropped_xdp_full +=
+            job_stats.num_external_shred_receiver_xdp_dropped_xdp_full;
         self.num_loopback_errs += job_stats.num_loopback_errs;
         self.num_shreds_skipped += job_stats.num_shreds_skipped;
         self.total_worker_time_us += job_stats.total_time;
@@ -1030,6 +1183,19 @@ mod tests {
     }
 
     #[test]
+    fn test_split_loopback_addrs() {
+        let loopback_v4 = "127.0.0.1:10080".parse::<SocketAddr>().unwrap();
+        let loopback_v6 = "[::1]:10080".parse::<SocketAddr>().unwrap();
+        let non_loopback = "10.0.0.1:10080".parse::<SocketAddr>().unwrap();
+
+        let (loopback_addrs, non_loopback_addrs) =
+            split_loopback_addrs([loopback_v4, non_loopback, loopback_v6]);
+
+        assert_eq!(loopback_addrs, [loopback_v4, loopback_v6]);
+        assert_eq!(non_loopback_addrs, [non_loopback]);
+    }
+
+    #[test]
     fn test_retransmit_external_receivers_are_deduped_and_bam_gated() {
         let bind_receiver = || {
             let socket = bind_to_localhost_unique().unwrap();
@@ -1128,7 +1294,8 @@ mod tests {
                 )]);
                 let mut rng = ChaChaRng::from_seed([0xa5; 32]);
                 let shred_deduper = ShredDeduper::<2>::new(&mut rng, /*num_bits:*/ 640_007);
-                retransmit_shred(
+                let mut stats = BatchStats::default();
+                let out = retransmit_shred(
                     shred.clone(),
                     &root_bank,
                     &shred_deduper,
@@ -1136,38 +1303,57 @@ mod tests {
                     &SocketAddrSpace::Unspecified,
                     &RetransmitSocket::Socket(&retransmit_socket),
                     &external_sender_socket,
-                    &mut BatchStats::default(),
+                    &mut stats,
                     &shred_receiver_addresses,
                     &bam_shred_receiver_addresses,
                     &shredstream_receiver_address,
                     &multicast_root_receiver_address,
                 )
-                .unwrap()
+                .unwrap();
+                (out, stats)
             };
+
+        let assert_external_stats = |stats: &BatchStats, num_addrs| {
+            assert_eq!(stats.num_external_shred_receiver_shreds, 1);
+            assert_eq!(stats.num_external_shred_receiver_addrs, num_addrs);
+            assert_eq!(stats.num_external_shred_receiver_udp_shreds, 1);
+            assert_eq!(stats.num_external_shred_receiver_udp_addrs, num_addrs);
+            assert_eq!(stats.num_external_shred_receiver_udp_loopback_shreds, 1);
+            assert_eq!(
+                stats.num_external_shred_receiver_udp_loopback_addrs,
+                num_addrs
+            );
+            assert_eq!(stats.num_external_shred_receiver_xdp_shreds, 0);
+        };
 
         let (t, d) = (&turbine_receiver, &duplicate_configured_receiver);
         let (c, b) = (&configured_receiver, &bam_receiver);
         let (s, m) = (&shredstream_receiver, &multicast_receiver);
 
-        let out = retransmit_once(false, 0, None, None);
+        let (out, stats) = retransmit_once(false, 0, None, None);
         assert_eq!(out.num_nodes, 2);
+        assert_external_stats(&stats, 1);
         assert_round(&[t, d, c], &[b]);
 
-        let out = retransmit_once(true, 0, None, None);
+        let (out, stats) = retransmit_once(true, 0, None, None);
         assert_eq!(out.num_nodes, 2);
+        assert_external_stats(&stats, 2);
         assert_round(&[t, d, c, b], &[]);
 
-        let out = retransmit_once(false, 0, Some(shredstream_addr), Some(multicast_addr));
+        let (out, stats) = retransmit_once(false, 0, Some(shredstream_addr), Some(multicast_addr));
         assert_eq!(out.num_nodes, 2);
+        assert_external_stats(&stats, 3);
         assert_round(&[t, d, c, s, m], &[b]);
 
-        let out = retransmit_once(false, 1, Some(shredstream_addr), Some(multicast_addr));
+        let (out, stats) = retransmit_once(false, 1, Some(shredstream_addr), Some(multicast_addr));
         assert_eq!(out.root_distance, 1);
         assert_eq!(out.num_nodes, 0);
+        assert_external_stats(&stats, 2);
         assert_round(&[d, c], &[t, b, s, m]);
 
-        let out = retransmit_once(true, 0, Some(turbine_addr), Some(configured_addr));
+        let (out, stats) = retransmit_once(true, 0, Some(turbine_addr), Some(configured_addr));
         assert_eq!(out.num_nodes, 2);
+        assert_external_stats(&stats, 2);
         assert_round(&[t, d, c, b], &[]);
     }
 

@@ -11,6 +11,12 @@
 This branch builds on [Jito v4.5.0](https://github.com/jito-foundation/jito-solana/releases/tag/v4.5.0-jito).
 It includes the optional [Vault IPC service](vault-mev/README.md).
 
+You can apply `Other performance improvements and backports` directly to
+`Vault MEV extensions` or after `Scheduler improvements`. This commit improves
+[reward vote delivery](votor-transport/README.md) and shred forwarding.
+The `--shred-retransmit-receiver-address-fast` option sends unverified data
+shreds. Receivers must verify them before use.
+
 ```sh
 git submodule update --init --recursive
 cargo build --locked --release -p agave-validator --bin agave-validator --features agave-unstable-api
@@ -85,6 +91,18 @@ For XDP zero-copy mode (`--xdp-zero-copy`), additional capabilities are needed:
 ```bash
 $ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_perfmon+eip' <path-to-agave-validator-binary>
 ```
+
+Use `--xdp-votor-duplicate-public` to also transmit GRE-routed Votor QUIC packets
+(including handshakes) through the public default route on the same XDP interface.
+This is disabled by default. Both copies retain the same UDP addresses, ports, and
+QUIC payload; QUIC discards duplicate packets before application delivery. Traffic
+already routed publicly is sent once, and other XDP modules are unaffected.
+The extra copy is best-effort and is skipped if the public route, neighbor, MTU,
+or ring capacity is unavailable. Logs report cumulative `XDP public duplicates`
+requested/sent/skipped counts per TX worker every minute while Votor is sending.
+Here `sent` counts frames submitted to the XDP TX ring.
+This does not change kernel routes, recover stale peer addresses, or control the
+peer's return route.
 
 # Testing
 

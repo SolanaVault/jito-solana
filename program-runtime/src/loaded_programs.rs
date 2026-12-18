@@ -7,7 +7,7 @@ use {
         },
         program_metrics::{EMA_SCALE, ProgramCacheStats},
     },
-    log::error,
+    log::{error, info},
     solana_clock::{Epoch, Slot},
     solana_pubkey::Pubkey,
     solana_sbpf::program::BuiltinProgram,
@@ -17,8 +17,8 @@ use {
         thread,
     },
     std::{
-        collections::{HashMap, hash_map::Entry},
-        sync::Weak,
+        collections::{HashMap, HashSet, hash_map::Entry},
+        sync::{LazyLock, Weak},
     },
 };
 
@@ -123,9 +123,79 @@ pub type Percent = u8;
 /// Equivalent to the former `percentage` crate's
 /// `Percentage::from(percent).apply_to(MAX_LOADED_ENTRY_COUNT)`,
 /// i.e. floor(MAX_LOADED_ENTRY_COUNT * percent / 100).
+#[cfg(test)]
 fn percent_of_max_entries(percent: Percent) -> usize {
     debug_assert!(percent <= 100, "percent must be <= 100");
     MAX_LOADED_ENTRY_COUNT.saturating_mul(percent as usize) / 100
+}
+
+/// Environment variable overriding [`MAX_LOADED_ENTRY_COUNT`] for the global program cache.
+///
+/// Unset, unparsable or zero keeps the default. Read once per process.
+pub const MAX_LOADED_ENTRY_COUNT_ENV: &str = "AGAVE_PROGRAM_CACHE_MAX_LOADED_ENTRY_COUNT";
+
+/// Environment variable naming programs (comma-separated base58 ids) that eviction must never
+/// unload from the global program cache. Read once per process.
+///
+/// Pin infrequently invoked programs to avoid recompilation after eviction.
+pub const PINNED_PROGRAMS_ENV: &str = "AGAVE_PROGRAM_CACHE_PINNED_PROGRAMS";
+
+/// The loaded-entry cap for the global program cache: `AGAVE_PROGRAM_CACHE_MAX_LOADED_ENTRY_COUNT`
+/// if set to a positive integer, else [`MAX_LOADED_ENTRY_COUNT`].
+pub fn max_loaded_entry_count_from_env() -> usize {
+    static CAP: LazyLock<usize> = LazyLock::new(|| {
+        let cap = match std::env::var(MAX_LOADED_ENTRY_COUNT_ENV) {
+            Ok(raw) => match raw.trim().parse::<usize>() {
+                Ok(0) | Err(_) => {
+                    error!(
+                        "{MAX_LOADED_ENTRY_COUNT_ENV}={raw:?} is not a positive integer; keeping \
+                         the default of {MAX_LOADED_ENTRY_COUNT}"
+                    );
+                    MAX_LOADED_ENTRY_COUNT
+                }
+                Ok(cap) => cap,
+            },
+            Err(_) => MAX_LOADED_ENTRY_COUNT,
+        };
+        info!(
+            "program cache: max loaded entry count = {cap} (default {MAX_LOADED_ENTRY_COUNT}, \
+             override with {MAX_LOADED_ENTRY_COUNT_ENV})"
+        );
+        cap
+    });
+    *CAP
+}
+
+/// The programs `AGAVE_PROGRAM_CACHE_PINNED_PROGRAMS` exempts from eviction; empty when unset.
+pub fn pinned_programs_from_env() -> &'static HashSet<Pubkey> {
+    static PINNED: LazyLock<HashSet<Pubkey>> = LazyLock::new(|| {
+        let mut pinned = HashSet::new();
+        if let Ok(raw) = std::env::var(PINNED_PROGRAMS_ENV) {
+            for id in raw.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+                match id.parse::<Pubkey>() {
+                    Ok(pubkey) => {
+                        pinned.insert(pubkey);
+                    }
+                    Err(err) => {
+                        error!("{PINNED_PROGRAMS_ENV}: ignoring {id:?}: not a pubkey ({err})")
+                    }
+                }
+            }
+        }
+        if pinned.is_empty() {
+            info!("program cache: no pinned programs (set {PINNED_PROGRAMS_ENV} to pin)");
+        } else {
+            let mut ids: Vec<String> = pinned.iter().map(|p| p.to_string()).collect();
+            ids.sort();
+            info!(
+                "program cache: {} pinned program(s) exempt from eviction: {}",
+                ids.len(),
+                ids.join(",")
+            );
+        }
+        pinned
+    });
+    &PINNED
 }
 
 /// Relationship between two fork IDs
@@ -259,6 +329,10 @@ pub struct ProgramCache<FG: ForkGraph> {
     pub fork_graph: Option<Weak<RwLock<FG>>>,
     /// Coordinates TX batches waiting for others to complete their task during cooperative loading
     pub loading_task_waiter: Arc<LoadingTaskWaiter>,
+    /// Loaded-entry cap eviction shrinks towards; see [`max_loaded_entry_count_from_env`].
+    pub max_loaded_entry_count: usize,
+    /// Programs eviction never unloads; see [`pinned_programs_from_env`].
+    pub pinned_programs: HashSet<Pubkey>,
 }
 
 impl<FG: ForkGraph> std::fmt::Debug for ProgramCache<FG> {
@@ -267,6 +341,8 @@ impl<FG: ForkGraph> std::fmt::Debug for ProgramCache<FG> {
             .field("root slot", &self.latest_root_slot)
             .field("stats", &self.stats)
             .field("index", &self.index)
+            .field("max_loaded_entry_count", &self.max_loaded_entry_count)
+            .field("pinned_programs", &self.pinned_programs)
             .finish()
     }
 }
@@ -392,7 +468,29 @@ impl<FG: ForkGraph> ProgramCache<FG> {
             stats: ProgramCacheStats::default(),
             fork_graph: None,
             loading_task_waiter: Arc::new(LoadingTaskWaiter::default()),
+            max_loaded_entry_count: max_loaded_entry_count_from_env(),
+            pinned_programs: pinned_programs_from_env().clone(),
         }
+    }
+
+    /// Override the loaded-entry cap eviction shrinks towards (tests, CLI plumbing).
+    pub fn set_max_loaded_entry_count(&mut self, max_loaded_entry_count: usize) {
+        self.max_loaded_entry_count = max_loaded_entry_count.max(1);
+    }
+
+    /// Replace the set of programs eviction never unloads (tests, CLI plumbing).
+    pub fn set_pinned_programs(&mut self, pinned_programs: HashSet<Pubkey>) {
+        self.pinned_programs = pinned_programs;
+    }
+
+    /// Loaded entries eviction may unload: everything [`Self::get_flattened_entries`] returns
+    /// minus the pinned programs.
+    fn evictable_entries(&self) -> Vec<(Pubkey, Arc<ProgramCacheEntry>)> {
+        let mut candidates = self.get_flattened_entries();
+        if !self.pinned_programs.is_empty() {
+            candidates.retain(|(id, _)| !self.pinned_programs.contains(id));
+        }
+        candidates
     }
 
     pub fn set_fork_graph(&mut self, fork_graph: Weak<RwLock<FG>>) {
@@ -808,12 +906,17 @@ impl<FG: ForkGraph> ProgramCache<FG> {
 
     /// Unloads programs which were used infrequently
     pub fn sort_and_unload(&mut self, shrink_to_percent: Percent) {
-        let mut sorted_candidates = self.get_flattened_entries();
+        let num_loaded = self.get_flattened_entries().len();
+        let mut sorted_candidates = self.evictable_entries();
         sorted_candidates
             .sort_by_cached_key(|(_id, program)| program.stats.uses.load(Ordering::Relaxed));
-        let num_to_unload = sorted_candidates
-            .len()
-            .saturating_sub(percent_of_max_entries(shrink_to_percent));
+        let num_to_unload = num_loaded
+            .saturating_sub(
+                self.max_loaded_entry_count
+                    .saturating_mul(shrink_to_percent as usize)
+                    / 100,
+            )
+            .min(sorted_candidates.len());
         for (program, entry) in sorted_candidates.iter().take(num_to_unload) {
             self.unload_program_entry(*program, entry);
         }
@@ -825,14 +928,22 @@ impl<FG: ForkGraph> ProgramCache<FG> {
     /// The eviction is performed enough number of times to reduce the cache usage to the given
     /// percentage.
     pub fn evict_using_random_selection(&mut self, shrink_to_percent: Percent, now: Slot) {
-        let mut candidates = self.get_flattened_entries();
+        let num_loaded = self.get_flattened_entries().len();
+        let mut candidates = self.evictable_entries();
         let mut rng = rng();
         self.stats
             .water_level
-            .store(candidates.len() as u64, Ordering::Relaxed);
-        let num_to_unload = candidates
-            .len()
-            .saturating_sub(percent_of_max_entries(shrink_to_percent));
+            .store(num_loaded as u64, Ordering::Relaxed);
+        let num_to_unload = num_loaded
+            .saturating_sub(
+                self.max_loaded_entry_count
+                    .saturating_mul(shrink_to_percent as usize)
+                    / 100,
+            )
+            .min(candidates.len());
+        if num_to_unload == 0 {
+            return;
+        }
         let mut sample_entry = |candidates: &Vec<(Pubkey, Arc<ProgramCacheEntry>)>| {
             // gen_range is deprecated in favor of random_range in rand>=0.9, but we also get
             // rnd() from shuttle, which doesn't yet support rand 0.9 APIs
@@ -1209,6 +1320,89 @@ pub(crate) mod tests {
         assert_eq!(num_unloaded, num_unloaded_expected);
         // The original tombstones are not evicted
         assert_eq!(num_tombstones, num_tombstones_expected);
+    }
+
+    fn loaded_entry_count(cache: &ProgramCache<TestForkGraph>, program: &Pubkey) -> usize {
+        match &cache.index {
+            crate::loaded_programs::IndexImplementation::V1 { entries, .. } => entries
+                .get(program)
+                .map(|second_level| {
+                    second_level
+                        .iter()
+                        .filter(|entry| matches!(entry.program, ProgramCacheEntryType::Loaded(_)))
+                        .count()
+                })
+                .unwrap_or(0),
+        }
+    }
+
+    #[test]
+    fn test_pinned_programs_survive_eviction() {
+        for use_random_selection in [true, false] {
+            let mut programs = vec![];
+            let mut cache = ProgramCache::<TestForkGraph>::new(0);
+            let pinned = Pubkey::new_unique();
+            let unpinned = Pubkey::new_unique();
+
+            // The pinned program is the least-used and least-recently-accessed entry in the
+            // cache: the natural first victim of either policy.
+            program_deploy_test_helper(&mut cache, pinned, vec![0, 10], vec![0, 0], &mut programs);
+            program_deploy_test_helper(
+                &mut cache,
+                unpinned,
+                vec![5, 11, 20],
+                vec![100, 200, 300],
+                &mut programs,
+            );
+            assert_eq!(loaded_entry_count(&cache, &pinned), 2);
+            assert_eq!(loaded_entry_count(&cache, &unpinned), 3);
+
+            cache.set_pinned_programs(std::collections::HashSet::from([pinned]));
+            // Cap of one entry, shrink to 0%: everything evictable must go.
+            cache.set_max_loaded_entry_count(1);
+            if use_random_selection {
+                cache.evict_using_random_selection(0, 21);
+            } else {
+                cache.sort_and_unload(0);
+            }
+
+            assert_eq!(
+                loaded_entry_count(&cache, &pinned),
+                2,
+                "pinned program was unloaded (random_selection={use_random_selection})"
+            );
+            assert_eq!(
+                loaded_entry_count(&cache, &unpinned),
+                0,
+                "unpinned program survived a full shrink (random_selection={use_random_selection})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_max_loaded_entry_count_override_bounds_eviction() {
+        let mut programs = vec![];
+        let mut cache = ProgramCache::<TestForkGraph>::new(0);
+        assert_eq!(
+            cache.max_loaded_entry_count,
+            crate::loaded_programs::max_loaded_entry_count_from_env()
+        );
+        let program = Pubkey::new_unique();
+        program_deploy_test_helper(
+            &mut cache,
+            program,
+            vec![0, 5, 10, 15],
+            vec![1, 2, 3, 4],
+            &mut programs,
+        );
+        // A cap of 2 at 100% keeps exactly 2 loaded entries; a zero cap is clamped to 1.
+        cache.set_max_loaded_entry_count(2);
+        cache.evict_using_random_selection(100, 21);
+        assert_eq!(loaded_entry_count(&cache, &program), 2);
+        cache.set_max_loaded_entry_count(0);
+        assert_eq!(cache.max_loaded_entry_count, 1);
+        cache.sort_and_unload(100);
+        assert_eq!(loaded_entry_count(&cache, &program), 1);
     }
 
     #[test]

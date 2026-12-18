@@ -1,0 +1,26 @@
+[package]
+name = "solana-sha256-hasher"
+version = "3.1.0"
+edition = "2021"
+description = "Solana SHA256 hashing"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/anza-xyz/solana-sdk"
+
+[features]
+metrics = ["dep:log"]
+sha2 = ["dep:sha2"]
+
+[dependencies]
+log = { version = "0.4.25", optional = true }
+solana-hash = { version = "4", features = ["atomic"] }
+
+[target.'cfg(not(any(target_os = "solana", target_arch = "bpf")))'.dependencies]
+sha2 = { version = "0.10.8", default-features = false }
+
+[target.'cfg(all(target_arch = "x86_64", not(target_os = "solana")))'.dependencies]
+cpufeatures = "0.2.17"
+
+[target.'cfg(any(target_os = "solana", target_arch = "bpf"))'.dependencies]
+sha2 = { version = "0.10.8", default-features = false, optional = true }
+solana-define-syscall = "4"

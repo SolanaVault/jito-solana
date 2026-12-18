@@ -100,4 +100,5 @@ pub struct AdminRpcRequestMetadataPostInit {
     pub relayer_config: Arc<ArcSwap<RelayerConfig>>,
     pub shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
     pub shred_retransmit_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
+    pub shred_retransmit_receiver_addresses_fast: Arc<ArcSwap<ShredReceiverAddresses>>,
 }

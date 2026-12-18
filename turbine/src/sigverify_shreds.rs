@@ -38,6 +38,8 @@ const SIGVERIFY_LRU_CACHE_CAPACITY: usize = 1 << 18;
 
 const DEDUPER_FALSE_POSITIVE_RATE: f64 = 0.001;
 const DEDUPER_NUM_BITS: u64 = 637_534_199; // 76MB
+const SERIAL_DEDUP_PACKET_THRESHOLD: usize = 32;
+const SERIAL_VERIFY_PACKET_THRESHOLD: usize = 8;
 const DEDUPER_RESET_CYCLE: Duration = Duration::from_secs(5 * 60);
 
 /// Maximum number of packet batches processed in a single sigverify iteration.
@@ -58,6 +60,12 @@ pub type RepairNonceLocationLookup = dyn Fn(shred::Nonce) -> Option<BlockLocatio
 
 #[derive(Default)]
 struct WorkerStats {
+    dedup_micros: u64,
+    bank_read_micros: u64,
+    leader_lookup_micros: u64,
+    sigverify_micros: u64,
+    num_leader_slots: u64,
+
     num_discards_post: usize,
     num_duplicates: usize,
 }
@@ -66,18 +74,34 @@ impl WorkerStats {
     fn accumulate(&mut self, stats: Self) {
         self.num_discards_post += stats.num_discards_post;
         self.num_duplicates += stats.num_duplicates;
+        self.dedup_micros += stats.dedup_micros;
+        self.bank_read_micros += stats.bank_read_micros;
+        self.leader_lookup_micros += stats.leader_lookup_micros;
+        self.sigverify_micros += stats.sigverify_micros;
+        self.num_leader_slots += stats.num_leader_slots;
     }
 
     fn add_batch(&mut self, counters: WorkerCounters) {
         self.accumulate(Self {
             num_discards_post: usize::from(counters.num_discards_post),
             num_duplicates: usize::from(counters.num_duplicates),
+            dedup_micros: counters.dedup_micros,
+            bank_read_micros: counters.bank_read_micros,
+            leader_lookup_micros: counters.leader_lookup_micros,
+            sigverify_micros: counters.sigverify_micros,
+            num_leader_slots: counters.num_leader_slots,
         });
     }
 }
 
 #[derive(Default)]
 struct WorkerCounters {
+    dedup_micros: u64,
+    bank_read_micros: u64,
+    leader_lookup_micros: u64,
+    sigverify_micros: u64,
+    num_leader_slots: u64,
+
     num_discards_post: u16,
     num_duplicates: u16,
 }
@@ -90,14 +114,9 @@ struct WorkerContext {
     deduper: Arc<Deduper<2, [u8]>>,
 }
 
-fn verify_batch(
-    batch: &mut PacketBatch,
-    ctx: &WorkerContext,
-    self_pubkey: &Pubkey,
-) -> WorkerCounters {
+fn dedup_batch(batch: &mut PacketBatch, deduper: &Deduper<2, [u8]>) -> u16 {
     debug_assert!(batch.len() <= usize::from(u16::MAX));
-    let mut counters = WorkerCounters::default();
-
+    let mut duplicates = 0;
     // Repair shreds include a randomly generated u32 nonce, so it does not
     // make sense to deduplicate the entire packet payload (i.e. they are not
     // duplicate of any other packet.data(..)).
@@ -119,16 +138,35 @@ fn verify_batch(
         }
 
         let duplicate = shred::wire::get_shred_without_retransmitter_signature(packet)
-            .map(|shred| ctx.deduper.dedup(shred))
+            .map(|shred| deduper.dedup(shred))
             .unwrap_or(true);
 
         if duplicate && !packet.meta().repair() {
             packet.meta_mut().set_discard(true);
-            counters.num_duplicates += 1;
+            duplicates += 1;
         }
     }
 
+    duplicates
+}
+
+fn verify_batch(
+    batch: &mut PacketBatch,
+    ctx: &WorkerContext,
+    self_pubkey: &Pubkey,
+    needs_dedup: bool,
+) -> WorkerCounters {
+    debug_assert!(batch.len() <= usize::from(u16::MAX));
+    let mut counters = WorkerCounters::default();
+    if needs_dedup {
+        let start = Instant::now();
+        counters.num_duplicates = dedup_batch(batch, &ctx.deduper);
+        counters.dedup_micros = start.elapsed().as_micros() as u64;
+    }
+    let bank_read_start = Instant::now();
     let working_bank = ctx.sharable_banks.load().working_bank;
+    counters.bank_read_micros = bank_read_start.elapsed().as_micros() as u64;
+    let lookup_start = Instant::now();
 
     let slot_leaders = get_slot_leaders(
         self_pubkey,
@@ -139,6 +177,9 @@ fn verify_batch(
     .filter_map(|(slot, pubkey)| pubkey.map(|pubkey| (slot, pubkey)))
     .chain(std::iter::once((Slot::MAX, Pubkey::default())))
     .collect::<SlotPubkeys>();
+    counters.leader_lookup_micros = lookup_start.elapsed().as_micros() as u64;
+    counters.num_leader_slots = slot_leaders.len().saturating_sub(1) as u64;
+    let verify_start = Instant::now();
 
     for packet in batch.iter_mut() {
         if packet.meta().discard() {
@@ -152,12 +193,14 @@ fn verify_batch(
         }
     }
 
+    counters.sigverify_micros = verify_start.elapsed().as_micros() as u64;
     counters
 }
 
 struct BatchJob {
     batch: PacketBatch,
     self_pubkey: Pubkey,
+    needs_dedup: bool,
 }
 
 struct BatchResult {
@@ -166,6 +209,7 @@ struct BatchResult {
 }
 
 struct ShredSigverifyWorkers {
+    context: WorkerContext,
     pool: ResultWorkerPool<BatchJob, BatchResult>,
 }
 
@@ -197,17 +241,36 @@ impl ShredSigverifyWorkers {
                 let BatchJob {
                     mut batch,
                     self_pubkey,
+                    needs_dedup,
                 } = job;
-                let counters = verify_batch(&mut batch, &ctx, &self_pubkey);
+                let counters = verify_batch(&mut batch, &ctx, &self_pubkey, needs_dedup);
                 BatchResult { batch, counters }
             }
         })
         .expect("failed to spawn shred sigverify workers");
 
-        Self { pool }
+        Self {
+            pool,
+            context: worker_context,
+        }
     }
 
-    fn process_batches(&self, packets: &mut Vec<PacketBatch>, self_pubkey: &Pubkey) -> WorkerStats {
+    // Avoid a worker round-trip for a handful of packets while retaining the
+    // same deduplication, leader lookup and signature checks in both paths.
+    fn process_inline(&self, batches: &mut [PacketBatch], self_pubkey: &Pubkey) -> WorkerStats {
+        let mut stats = WorkerStats::default();
+        for batch in batches {
+            stats.add_batch(verify_batch(batch, &self.context, self_pubkey, true));
+        }
+        stats
+    }
+
+    fn process_batches(
+        &self,
+        packets: &mut Vec<PacketBatch>,
+        self_pubkey: &Pubkey,
+        serial_dedup: bool,
+    ) -> WorkerStats {
         if packets.is_empty() {
             return WorkerStats::default();
         }
@@ -220,14 +283,22 @@ impl ShredSigverifyWorkers {
 
         let num_batches = packets.len();
 
-        for batch in packets.drain(..) {
+        let mut worker_stats = WorkerStats::default();
+        for mut batch in packets.drain(..) {
+            // Small bursts keep arrival order for the bloom filter even when
+            // signature verification for earlier batches is already in flight.
+            if serial_dedup {
+                let start = Instant::now();
+                worker_stats.num_duplicates +=
+                    usize::from(dedup_batch(&mut batch, &self.context.deduper));
+                worker_stats.dedup_micros += start.elapsed().as_micros() as u64;
+            }
             self.pool.send(BatchJob {
                 batch,
                 self_pubkey: *self_pubkey,
+                needs_dedup: !serial_dedup,
             });
         }
-
-        let mut worker_stats = WorkerStats::default();
 
         for _ in 0..num_batches {
             match self.pool.recv() {
@@ -326,28 +397,43 @@ fn run_shred_sigverify(
     const RECV_TIMEOUT: Duration = Duration::from_secs(1);
 
     let packets = shred_fetch_receiver.recv_timeout(RECV_TIMEOUT)?;
-    stats.num_packets += packets.len();
+    let mut num_packets = packets.len();
     shred_buffer.push(packets);
 
     for packets in shred_fetch_receiver
         .try_iter()
         .take(SIGVERIFY_SHRED_BATCH_SIZE.get() - 1)
     {
-        stats.num_packets += packets.len();
+        num_packets += packets.len();
         shred_buffer.push(packets);
     }
 
     let now = Instant::now();
 
+    stats.num_packets += num_packets;
     stats.num_iters += 1;
     stats.num_batches += shred_buffer.len();
+    let count_start = Instant::now();
     stats.num_discards_pre += count_discards(shred_buffer);
+    stats.count_discards_pre_micros += count_start.elapsed().as_micros() as u64;
 
-    let worker_stats = workers.process_batches(shred_buffer, self_pubkey);
+    let serial_dedup = num_packets <= SERIAL_DEDUP_PACKET_THRESHOLD;
+    if serial_dedup {
+        stats.num_serial_dedup_iters += 1;
+        stats.num_serial_dedup_packets += num_packets;
+    }
+    let worker_stats = if num_packets <= SERIAL_VERIFY_PACKET_THRESHOLD {
+        stats.num_serial_verify_iters += 1;
+        stats.num_serial_verify_packets += num_packets;
+        workers.process_inline(shred_buffer, self_pubkey)
+    } else {
+        workers.process_batches(shred_buffer, self_pubkey, serial_dedup)
+    };
     stats.worker_stats.accumulate(worker_stats);
 
     stats.verify_micros += now.elapsed().as_micros() as u64;
 
+    let extract_start = Instant::now();
     let mut retransmit_shreds = Vec::new();
     let mut verified_shreds = Vec::new();
 
@@ -375,7 +461,11 @@ fn run_shred_sigverify(
         }
     }
 
+    stats.extract_micros += extract_start.elapsed().as_micros() as u64;
     stats.num_retransmit_shreds += retransmit_shreds.len();
+    stats.num_repair_shreds += verified_shreds.len() - retransmit_shreds.len();
+    stats.num_verified_shreds += verified_shreds.len();
+    let send_start = Instant::now();
 
     for shreds in &retransmit_shreds
         .into_iter()
@@ -396,7 +486,11 @@ fn run_shred_sigverify(
             .max(retransmit_sender.queue_len());
     }
 
-    verified_sender.send(verified_shreds)?;
+    stats.retransmit_send_micros += send_start.elapsed().as_micros() as u64;
+    let verified_start = Instant::now();
+    let result = verified_sender.send(verified_shreds);
+    stats.verified_send_micros += verified_start.elapsed().as_micros() as u64;
+    result?;
 
     stats.elapsed_micros += now.elapsed().as_micros() as u64;
     shred_buffer.clear();
@@ -497,6 +591,16 @@ impl<T> From<SendError<T>> for ShredSigverifyError {
 
 struct ShredSigVerifyStats {
     since: Instant,
+    num_serial_dedup_iters: usize,
+    num_serial_dedup_packets: usize,
+    num_serial_verify_iters: usize,
+    num_serial_verify_packets: usize,
+    num_repair_shreds: usize,
+    num_verified_shreds: usize,
+    count_discards_pre_micros: u64,
+    extract_micros: u64,
+    retransmit_send_micros: u64,
+    verified_send_micros: u64,
     num_iters: usize,
     num_batches: usize,
     num_packets: usize,
@@ -520,6 +624,17 @@ impl ShredSigVerifyStats {
     fn new(now: Instant) -> Self {
         Self {
             since: now,
+            num_serial_dedup_iters: 0,
+            num_serial_dedup_packets: 0,
+            num_serial_verify_iters: 0,
+            num_serial_verify_packets: 0,
+            num_repair_shreds: 0,
+            num_verified_shreds: 0,
+            count_discards_pre_micros: 0,
+            extract_micros: 0,
+            retransmit_send_micros: 0,
+            verified_send_micros: 0,
+
             num_iters: 0,
             num_batches: 0,
             num_packets: 0,
@@ -565,6 +680,37 @@ impl ShredSigVerifyStats {
                 self.num_unknown_block_location,
                 i64
             ),
+            ("num_serial_dedup_iters", self.num_serial_dedup_iters, i64),
+            (
+                "num_serial_dedup_packets",
+                self.num_serial_dedup_packets,
+                i64
+            ),
+            ("num_serial_verify_iters", self.num_serial_verify_iters, i64),
+            (
+                "num_serial_verify_packets",
+                self.num_serial_verify_packets,
+                i64
+            ),
+            ("num_repair_shreds", self.num_repair_shreds, i64),
+            ("num_verified_shreds", self.num_verified_shreds, i64),
+            (
+                "count_discards_pre_micros",
+                self.count_discards_pre_micros,
+                i64
+            ),
+            ("extract_micros", self.extract_micros, i64),
+            ("retransmit_send_micros", self.retransmit_send_micros, i64),
+            ("verified_send_micros", self.verified_send_micros, i64),
+            ("dedup_micros", self.worker_stats.dedup_micros, i64),
+            ("bank_read_micros", self.worker_stats.bank_read_micros, i64),
+            (
+                "leader_lookup_micros",
+                self.worker_stats.leader_lookup_micros,
+                i64
+            ),
+            ("sigverify_micros", self.worker_stats.sigverify_micros, i64),
+            ("num_leader_slots", self.worker_stats.num_leader_slots, i64),
             ("elapsed_micros", self.elapsed_micros, i64),
             ("verify_micros", self.verify_micros, i64),
         );
@@ -718,11 +864,12 @@ mod tests {
         let batch = BytesPacketBatch::from(vec![shred.payload().to_bytes_packet(None)]);
         let mut batches = vec![PacketBatch::from(batch)];
 
-        workers.process_batches(&mut batches, &node_pubkey);
+        workers.process_batches(&mut batches, &node_pubkey, false);
     }
 
-    #[test]
-    fn test_sigverify_shreds_verify_batches() {
+    #[test_case(true)]
+    #[test_case(false)]
+    fn test_sigverify_shreds_verify_batches(inline: bool) {
         let leader_keypair = Arc::new(Keypair::new());
         let wrong_keypair = Keypair::new();
         let node_pubkey = Pubkey::new_unique();
@@ -765,7 +912,11 @@ mod tests {
         ]);
         let mut batches = vec![PacketBatch::from(batch)];
 
-        let worker_stats = workers.process_batches(&mut batches, &node_pubkey);
+        let worker_stats = if inline {
+            workers.process_inline(&mut batches, &node_pubkey)
+        } else {
+            workers.process_batches(&mut batches, &node_pubkey, false)
+        };
 
         assert_eq!(worker_stats.num_discards_post, 1);
         assert!(!batches[0].first().unwrap().meta().discard());
@@ -897,7 +1048,7 @@ mod tests {
             batches.push(PacketBatch::from(batch));
         }
 
-        let worker_stats = workers.process_batches(&mut batches, &node_pubkey);
+        let worker_stats = workers.process_batches(&mut batches, &node_pubkey, false);
 
         assert_eq!(batches.len(), NUM_BATCHES);
 
@@ -950,7 +1101,7 @@ mod tests {
             batches.push(PacketBatch::from(batch));
         }
 
-        let worker_stats = workers.process_batches(&mut batches, &node_pubkey);
+        let worker_stats = workers.process_batches(&mut batches, &node_pubkey, false);
 
         assert_eq!(batches.len(), NUM_BATCHES);
 
@@ -968,6 +1119,85 @@ mod tests {
 
         assert_eq!(worker_stats.num_duplicates, num_discards);
         assert_eq!(worker_stats.num_discards_post, num_discards);
+    }
+
+    #[test]
+    fn test_sigverify_serial_dedup_threshold_is_independent_of_verification() {
+        let leader = Keypair::new();
+        let bank = Bank::new_for_tests(
+            &create_genesis_config_with_leader(100, &leader.pubkey(), 10).genesis_config,
+        );
+        let schedule = Arc::new(LeaderScheduleCache::new_from_bank(&bank));
+        let workers = new_sigverify_workers(BankForks::new_rw_arc(bank), schedule, 2);
+        let (shreds, _) = Shredder::new(1, 0, 1, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &leader,
+                &create_ticks(1, 1, Hash::new_unique()),
+                false,
+                Hash::new_unique(),
+                0,
+                0,
+                &mut ProcessShredsStats::default(),
+            );
+        let node = Pubkey::new_unique();
+        let retransmit = shred::filter::new_dummy_retransmit_sender();
+        let (input, batches) = crossbeam_channel::unbounded();
+        let (verified, output) = crossbeam_channel::unbounded();
+
+        for (index, (count, serial_dedup, serial_verify)) in [
+            (8, true, true),
+            (9, true, false),
+            (32, true, false),
+            (33, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = shreds[index].payload();
+            let mut repair = payload.to_bytes_packet(Some(7));
+            repair.meta_mut().flags |= PacketFlags::REPAIR;
+            input
+                .send(BytesPacketBatch::from(vec![repair]).into())
+                .unwrap();
+            input
+                .send(BytesPacketBatch::from(vec![payload.to_bytes_packet(None); count - 1]).into())
+                .unwrap();
+            let mut stats = ShredSigVerifyStats::new(Instant::now());
+            assert!(
+                run_shred_sigverify(
+                    &workers,
+                    &node,
+                    &batches,
+                    &retransmit,
+                    &verified,
+                    &|nonce| (nonce == 7).then_some(BlockLocation::Original),
+                    &mut stats,
+                    &mut Vec::new(),
+                )
+                .is_ok()
+            );
+            let shreds = output.recv().unwrap();
+            assert_eq!(stats.num_serial_dedup_iters, usize::from(serial_dedup));
+            assert_eq!(stats.num_serial_verify_iters, usize::from(serial_verify));
+            assert_eq!(
+                stats.num_serial_dedup_packets,
+                if serial_dedup { count } else { 0 }
+            );
+            assert_eq!(
+                stats.num_serial_verify_packets,
+                if serial_verify { count } else { 0 }
+            );
+            assert_eq!(stats.num_repair_shreds, 1);
+            if serial_dedup {
+                // The first (repair) copy seeds the filter. All identical
+                // turbine copies are discarded before they can be retransmitted.
+                assert_eq!(shreds.len(), 1);
+                assert!(shreds[0].1);
+                assert_eq!(stats.worker_stats.num_duplicates, count - 1);
+                assert_eq!(stats.num_retransmit_shreds, 0);
+            }
+        }
     }
 
     #[test]
@@ -1023,7 +1253,7 @@ mod tests {
         let batch = BytesPacketBatch::from(vec![turbine_a, repair_a, repair_b, turbine_b]);
         let mut batches = vec![PacketBatch::from(batch)];
 
-        let worker_stats = workers.process_batches(&mut batches, &node_pubkey);
+        let worker_stats = workers.process_batches(&mut batches, &node_pubkey, false);
         let batch = &batches[0];
 
         assert!(!batch.first().unwrap().meta().discard());

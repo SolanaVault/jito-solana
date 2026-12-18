@@ -599,12 +599,32 @@ impl Router {
     }
 
     fn default_route(&self) -> Result<NextHop, RouteError> {
+        self.route_default_v4(Ipv4Addr::UNSPECIFIED)
+    }
+
+    fn route_default_v4(&self, dest_ip: Ipv4Addr) -> Result<NextHop, RouteError> {
         let default_route = self
             .ipv4_lpm
             .default_route()
             .and_then(|route_idx| self.routes.get(route_idx as usize))
             .ok_or(RouteError::NoRouteFound(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))?;
-        self.resolve_next_hop(Ipv4Addr::UNSPECIFIED, default_route)
+        self.resolve_next_hop(dest_ip, default_route)
+    }
+
+    /// Bypass the destination's GRE route using the public default on the same underlay NIC.
+    /// Preserve the inner source IP so both copies belong to the same QUIC connection.
+    pub(crate) fn public_duplicate_v4(
+        &self,
+        dest_ip: Ipv4Addr,
+        normal: &NextHop,
+    ) -> Option<NextHop> {
+        let gre = normal.gre.as_ref()?;
+        let mut public = self.route_default_v4(dest_ip).ok()?;
+        if public.gre.is_some() || public.if_index != gre.underlay_if_index {
+            return None;
+        }
+        public.preferred_src_ip = normal.preferred_src_ip;
+        Some(public)
     }
 
     pub fn default(&self) -> Result<NextHop, RouteError> {
@@ -835,6 +855,79 @@ mod tests {
             Some(100),
         )));
         tables
+    }
+
+    #[test]
+    fn public_duplicate_bypasses_gre_and_preserves_the_inner_source() {
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        let backup = Ipv4Addr::new(10, 0, 1, 1);
+        let remote = Ipv4Addr::new(198, 51, 100, 1);
+        let destination = Ipv4Addr::new(203, 0, 113, 1);
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        let mut tables = dual_default_tables(gateway, backup);
+        tables.upsert_interface(InterfaceInfo {
+            if_index: 100,
+            mtu: 1476,
+            gre_tunnel: Some(GreTunnelInfo {
+                local: source.into(),
+                remote: remote.into(),
+                ttl: 64,
+                tos: 0,
+                pmtudisc: 0,
+            }),
+            vlan_link: None,
+        });
+        tables.upsert_route(test_route_entry(Some(remote), Some(gateway), 1, 32, 254));
+        let mut overlay = test_route_entry(Some(destination), None, 100, 32, 254);
+        overlay.pref_src = Some(source.into());
+        tables.upsert_route(overlay);
+        let router = Router::from_tables(tables.clone()).unwrap();
+        let normal = router.route_v4(destination).unwrap();
+        assert!(normal.gre.is_some());
+        let public = router.public_duplicate_v4(destination, &normal).unwrap();
+        assert!(public.gre.is_none());
+        assert_eq!(public.if_index, 1);
+        assert_eq!(public.ip_addr, IpAddr::V4(gateway));
+        assert_eq!(public.mac_addr, normal.mac_addr);
+        assert_eq!(public.preferred_src_ip, Some(source));
+
+        // A public destination must only be sent once.
+        let already_public = router.route_v4(remote).unwrap();
+        assert!(
+            router
+                .public_duplicate_v4(remote, &already_public)
+                .is_none()
+        );
+
+        // An XDP socket cannot use a default route through a different NIC.
+        tables.remove_route(test_route_entry_with_priority(
+            None,
+            Some(gateway),
+            1,
+            0,
+            254,
+            Some(100),
+        ));
+        let router = Router::from_tables(tables.clone()).unwrap();
+        assert!(router.public_duplicate_v4(destination, &normal).is_none());
+
+        // A missing public route does not change the normal GRE route.
+        tables.remove_route(test_route_entry_with_priority(
+            None,
+            Some(backup),
+            2,
+            0,
+            254,
+            Some(200),
+        ));
+        let router = Router::from_tables(tables.clone()).unwrap();
+        assert!(router.route_v4(destination).unwrap().gre.is_some());
+        assert!(router.public_duplicate_v4(destination, &normal).is_none());
+
+        // A default through another tunnel is not a public alternative.
+        tables.upsert_route(test_route_entry(None, None, 100, 0, 254));
+        let router = Router::from_tables(tables).unwrap();
+        assert!(router.public_duplicate_v4(destination, &normal).is_none());
     }
 
     #[test]

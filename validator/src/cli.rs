@@ -86,7 +86,8 @@ pub fn app<'a>(version: &'a str, default_args: &'a DefaultArgs) -> App<'a, 'a> {
         .subcommand(commands::block_engine::command())
         .subcommand(commands::relayer::command(default_args))
         .subcommand(commands::shred::shred_receiver_command())
-        .subcommand(commands::shred::shred_retransmit_receiver_command());
+        .subcommand(commands::shred::shred_retransmit_receiver_command())
+        .subcommand(commands::shred::shred_retransmit_receiver_fast_command());
 
     commands::run::add_args(app, default_args)
         .args(&thread_args(&default_args.thread_args))

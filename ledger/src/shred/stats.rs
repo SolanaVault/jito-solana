@@ -74,6 +74,11 @@ pub struct ShredFetchStats {
     pub(super) invalid_data_size: usize,
     since: Option<Instant>,
     pub overflow_shreds: usize,
+    pub num_duplicate_shreds: usize,
+    pub num_duplicate_shreds_payload: usize,
+    pub num_deduper_saturations: usize,
+    pub num_removed_discarded_shreds: usize,
+    pub num_discarded_batches: usize,
 }
 
 impl ProcessShredsStats {
@@ -214,6 +219,19 @@ impl ShredFetchStats {
                 i64
             ),
             ("overflow_shreds", self.overflow_shreds, i64),
+            ("num_duplicate_shreds", self.num_duplicate_shreds, i64),
+            (
+                "num_duplicate_shreds_payload",
+                self.num_duplicate_shreds_payload,
+                i64
+            ),
+            ("num_deduper_saturations", self.num_deduper_saturations, i64),
+            (
+                "num_removed_discarded_shreds",
+                self.num_removed_discarded_shreds,
+                i64
+            ),
+            ("num_discarded_batches", self.num_discarded_batches, i64),
             (
                 "unexpected_data_complete_shred",
                 self.unexpected_data_complete_shred,

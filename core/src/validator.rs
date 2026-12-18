@@ -432,6 +432,9 @@ pub struct ValidatorConfig {
     /// Configured external receivers for TVU retransmit-stage shreds.
     /// Does not apply to this validator's own direct leader broadcast path.
     pub shred_retransmit_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
+    /// Configured external receivers for unverified data shreds, forwarded directly from TVU
+    /// ingress immediately after each receive syscall.
+    pub shred_retransmit_receiver_addresses_fast: Arc<ArcSwap<ShredReceiverAddresses>>,
     /// Automatically detected multicast destination for leader shreds.
     pub multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
     pub tip_manager_config: TipManagerConfig,
@@ -527,6 +530,7 @@ impl ValidatorConfig {
             block_engine_config: Arc::default(),
             shred_receiver_addresses: Arc::default(),
             shred_retransmit_receiver_addresses: Arc::default(),
+            shred_retransmit_receiver_addresses_fast: Arc::default(),
             multicast_receiver_address: Arc::default(),
             tip_manager_config: TipManagerConfig::default(),
             bam_url: Arc::default(),
@@ -600,6 +604,8 @@ pub struct XdpComponents {
     pub repair: Option<Box<[usize]>>,
     pub gossip: Option<Box<[usize]>>,
     pub votor: Option<Box<[usize]>>,
+    /// Duplicate Votor QUIC packets (including handshakes) over GRE and the public default.
+    pub votor_duplicate_public: bool,
 }
 
 impl XdpComponents {
@@ -1617,7 +1623,8 @@ impl Validator {
                     (
                         sender
                             .subset(&positions)
-                            .expect("XDP sender positions were validated"),
+                            .expect("XDP sender positions were validated")
+                            .with_public_duplication(components.votor_duplicate_public),
                         src_ip,
                     )
                 }),
@@ -1857,6 +1864,7 @@ impl Validator {
             reward_aggregates_sender,
             shredstream_receiver_address.clone(),
             config.shred_retransmit_receiver_addresses.clone(),
+            config.shred_retransmit_receiver_addresses_fast.clone(),
             bam_shred_receiver_addresses.clone(),
             multicast_root_receiver_address.clone(),
         )
@@ -1983,6 +1991,9 @@ impl Validator {
             relayer_config: config.relayer_config.clone(),
             shred_receiver_addresses: config.shred_receiver_addresses.clone(),
             shred_retransmit_receiver_addresses: config.shred_retransmit_receiver_addresses.clone(),
+            shred_retransmit_receiver_addresses_fast: config
+                .shred_retransmit_receiver_addresses_fast
+                .clone(),
         });
 
         let multicast_shred_check_services = (!config.disable_multicast_shred_check)
@@ -2201,11 +2212,13 @@ impl Validator {
         self.accounts_background_service
             .join()
             .expect("accounts_background_service");
+        self.tpu.join().expect("tpu");
+        self.tvu.join().expect("tvu");
+        // Join after TPU/TVU: they hold XdpSender clones, and the transmitter
+        // threads treat sender disconnect as one of their shutdown signals.
         if let Some(xdp_transmitter) = self.xdp_transmitter {
             xdp_transmitter.join().expect("xdp_transmitter");
         }
-        self.tpu.join().expect("tpu");
-        self.tvu.join().expect("tvu");
         // TSS can drain safely once its producers have stopped.
         if let Some(transaction_status_service) = self.transaction_status_service {
             transaction_status_service
@@ -3482,6 +3495,7 @@ mod tests {
             repair: Some([1, 1].into()),
             gossip: None,
             votor: None,
+            votor_duplicate_public: false,
         };
         let error = components.validate_sender_positions(2).unwrap_err();
         assert!(

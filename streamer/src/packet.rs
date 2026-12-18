@@ -32,7 +32,7 @@ This is a wrapper around recvmmsg(7) call.
  You may want to call `sock.set_read_timeout(Some(Duration::from_secs(1)));` or similar
  prior to calling this function if you require this to actually time out after 1 second.
 */
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 pub(crate) fn recv_from(
     batch: &mut BytesPacketBatch,
     socket: &UdpSocket,
@@ -42,6 +42,23 @@ pub(crate) fn recv_from(
     max_wait: Option<Duration>,
     pool: &mut PacketBufferPool,
 ) -> Result<usize> {
+    recv_from_with_packet_chunk_handler(batch, socket, max_wait, pool, &mut |_| {})
+}
+
+#[cfg(not(unix))]
+pub(crate) fn recv_from_with_packet_chunk_handler<F>(
+    batch: &mut BytesPacketBatch,
+    socket: &UdpSocket,
+    // If max_wait is None, reads from the socket until either:
+    //   * 64 packets are read (PACKETS_PER_BATCH == 64), or
+    //   * There are no more data available to read from the socket.
+    max_wait: Option<Duration>,
+    pool: &mut PacketBufferPool,
+    packet_chunk_handler: &mut F,
+) -> Result<usize>
+where
+    F: FnMut(&[BytesPacket]),
+{
     batch.clear();
     //DOCUMENTED SIDE-EFFECT
     //Performance out of the IO without poll
@@ -65,6 +82,7 @@ pub(crate) fn recv_from(
                 return Err(e);
             }
             Ok(npkts) => {
+                packet_chunk_handler(&batch[batch.len() - npkts..]);
                 // The batch is cleared on entry, so it holding exactly the packets of this
                 // call means this was the first one.
                 if batch.len() == npkts {
@@ -87,7 +105,7 @@ pub(crate) fn recv_from(
 
 /// Receive multiple messages from `sock` into buffer provided in `batch`.
 /// This is a wrapper around recvmmsg(7) call.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn recv_from(
     batch: &mut BytesPacketBatch,
     socket: &UdpSocket,
@@ -98,6 +116,24 @@ pub(crate) fn recv_from(
     poll_fd: &mut [PollFd],
     pool: &mut PacketBufferPool,
 ) -> Result<usize> {
+    recv_from_with_packet_chunk_handler(batch, socket, max_wait, poll_fd, pool, &mut |_| {})
+}
+
+#[cfg(unix)]
+pub(crate) fn recv_from_with_packet_chunk_handler<F>(
+    batch: &mut BytesPacketBatch,
+    socket: &UdpSocket,
+    // If max_wait is None, reads from the socket until either:
+    //   * 64 packets are read (PACKETS_PER_BATCH == 64), or
+    //   * There are no more data available to read from the socket.
+    max_wait: Option<Duration>,
+    poll_fd: &mut [PollFd],
+    pool: &mut PacketBufferPool,
+    packet_chunk_handler: &mut F,
+) -> Result<usize>
+where
+    F: FnMut(&[BytesPacket]),
+{
     use crate::streamer::SOCKET_READ_TIMEOUT;
 
     // Implementation note:
@@ -132,17 +168,22 @@ pub(crate) fn recv_from(
     /// On subsequent iterations, when [`ErrorKind::WouldBlock`] is encountered:
     /// - If any packets were read, the function will exit.
     /// - If no packets were read, the function will return an error.
-    fn recv_from_once(
+    fn recv_from_once<F>(
         batch: &mut BytesPacketBatch,
         socket: &UdpSocket,
         poll_fd: &mut [PollFd],
         pool: &mut PacketBufferPool,
-    ) -> Result<usize> {
+        packet_chunk_handler: &mut F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&[BytesPacket]),
+    {
         let mut did_poll = false;
 
         loop {
             match recv_mmsg(socket, batch, pool) {
-                Ok(_) => {
+                Ok(npkts) => {
+                    packet_chunk_handler(&batch[batch.len() - npkts..]);
                     if batch.len() >= PACKETS_PER_BATCH {
                         break;
                     }
@@ -176,13 +217,17 @@ pub(crate) fn recv_from(
     ///
     /// On subsequent iterations, when [`ErrorKind::WouldBlock`] is encountered, poll for the
     /// saturating duration since the start of the loop.
-    fn recv_from_coalesce(
+    fn recv_from_coalesce<F>(
         batch: &mut BytesPacketBatch,
         socket: &UdpSocket,
         max_wait: Duration,
         poll_fd: &mut [PollFd],
         pool: &mut PacketBufferPool,
-    ) -> Result<usize> {
+        packet_chunk_handler: &mut F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&[BytesPacket]),
+    {
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
@@ -204,7 +249,8 @@ pub(crate) fn recv_from(
 
         loop {
             match recv_mmsg(socket, batch, pool) {
-                Ok(_) => {
+                Ok(npkts) => {
+                    packet_chunk_handler(&batch[batch.len() - npkts..]);
                     if batch.len() >= PACKETS_PER_BATCH {
                         break;
                     }
@@ -270,8 +316,10 @@ pub(crate) fn recv_from(
 
     batch.clear();
     let i = match max_wait {
-        Some(max_wait) => recv_from_coalesce(batch, socket, max_wait, poll_fd, pool),
-        None => recv_from_once(batch, socket, poll_fd, pool),
+        Some(max_wait) => {
+            recv_from_coalesce(batch, socket, max_wait, poll_fd, pool, packet_chunk_handler)
+        }
+        None => recv_from_once(batch, socket, poll_fd, pool, packet_chunk_handler),
     }?;
 
     Ok(i)

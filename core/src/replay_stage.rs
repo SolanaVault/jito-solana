@@ -1971,6 +1971,7 @@ impl ReplayStage {
         };
 
         let vote = Vote::new_genesis_vote(block);
+        let created_at = Instant::now();
         match voting_utils::generate_vote_tx(
             vote,
             bank_forks.read().unwrap().root_bank().as_ref(),
@@ -1990,6 +1991,8 @@ impl ReplayStage {
                 // Unlikely that these channels are backed up, but even so we have refresh logic on the genesis vote
                 let _ = own_vote_sender.try_send(vote_msg.clone());
                 let _ = bls_sender.try_send(BLSOp::PushVote {
+                    created_at,
+                    identity: identity_keypair.pubkey(),
                     vote: Arc::new(vote_msg),
                 });
             }

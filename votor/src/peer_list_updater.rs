@@ -1,4 +1,5 @@
 use {
+    crate::slot_clock::SharedAlpenglowSlotClock,
     agave_bls_sigverify::bls_sigverifier::NUM_SLOTS_FOR_VERIFY,
     agave_votor_messages::{migration::MigrationStatus, reward_certificate::NUM_SLOTS_FOR_REWARD},
     agave_votor_transport::{PeerList, PeerListSender},
@@ -6,6 +7,7 @@ use {
     crossbeam_channel::{RecvTimeoutError, Sender, bounded},
     solana_gossip::cluster_info::ClusterInfo,
     solana_keypair::Keypair,
+    solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_pubkey::Pubkey,
     solana_runtime::bank_forks::SharableBanks,
     solana_signer::Signer,
@@ -22,6 +24,8 @@ use {
 
 /// How often the endpoint peer_list is refreshed to track IP changes in gossip.
 const PEER_LIST_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+// Allow time for repeated handshakes and a bounded background discovery before voting.
+const REWARD_LEADER_LOOKAHEAD_SLOTS: u64 = 128;
 
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -39,6 +43,7 @@ pub struct PeerListUpdater {
     peer_overrides: Arc<ArcSwap<HashMap<Pubkey, Option<SocketAddr>>>>,
     /// Used to hold off connecting to peers until migration.
     migration_status: Arc<MigrationStatus>,
+    reward_schedule: Option<(Arc<LeaderScheduleCache>, SharedAlpenglowSlotClock)>,
 }
 
 impl PeerListUpdater {
@@ -53,6 +58,7 @@ impl PeerListUpdater {
             peer_list_sender,
             peer_overrides,
             Arc::new(MigrationStatus::post_migration_status()),
+            None,
         )
     }
 
@@ -61,12 +67,14 @@ impl PeerListUpdater {
         peer_list_sender: PeerListSender,
         peer_overrides: Arc<ArcSwap<HashMap<Pubkey, Option<SocketAddr>>>>,
         migration_status: Arc<MigrationStatus>,
+        reward_schedule: Option<(Arc<LeaderScheduleCache>, SharedAlpenglowSlotClock)>,
     ) -> Self {
         Self {
             sharable_banks,
             peer_list_sender,
             peer_overrides,
             migration_status,
+            reward_schedule,
         }
     }
 
@@ -146,10 +154,31 @@ impl PeerListUpdater {
                     (pubkey, socket)
                 }),
         );
+        let mut upcoming_reward_leaders = HashSet::new();
+        if push_enabled && let Some((schedule, clock)) = &self.reward_schedule {
+            let observed_slot = clock.load().map_or(0, |info| info.slot);
+            let first = self
+                .sharable_banks
+                .working()
+                .slot()
+                .max(observed_slot)
+                .max(root.slot().saturating_add(1));
+            // Include imminent reward slots for votes that may already be in flight.
+            let end = first
+                .saturating_add(NUM_SLOTS_FOR_REWARD)
+                .saturating_add(REWARD_LEADER_LOOKAHEAD_SLOTS);
+            upcoming_reward_leaders.extend(
+                (first..end)
+                    .filter_map(|slot| schedule.slot_leader_at(slot, Some(&root)))
+                    .map(|leader| leader.id)
+                    .filter(|leader| leader != my_identity && new_peers.contains_key(leader)),
+            );
+        }
         // Publish the latest version - this neither blocks nor fails.
         self.peer_list_sender.send_replace(Arc::new(PeerList {
             peers: new_peers,
             push_enabled,
+            upcoming_reward_leaders,
         }));
     }
 }
@@ -180,6 +209,7 @@ impl PeerListService {
         sharable_banks: SharableBanks,
         peer_overrides: Arc<ArcSwap<HashMap<Pubkey, Option<SocketAddr>>>>,
         migration_status: Arc<MigrationStatus>,
+        reward_schedule: Option<(Arc<LeaderScheduleCache>, SharedAlpenglowSlotClock)>,
     ) -> Self {
         let (key_updater_sender, key_updater_receiver) = bounded(16);
         let key_updater = Arc::new(PeerListKeyUpdater {
@@ -193,6 +223,7 @@ impl PeerListService {
                     peer_list,
                     peer_overrides,
                     migration_status,
+                    reward_schedule,
                 );
 
                 info!("AlpenglowPeerListService has started");
@@ -380,6 +411,7 @@ mod tests {
         watch::channel(Arc::new(PeerList {
             peers: HashMap::new(),
             push_enabled: false,
+            upcoming_reward_leaders: HashSet::new(),
         }))
     }
 
@@ -418,6 +450,56 @@ mod tests {
         assert!(
             !snapshot.push_enabled,
             "an unstaked node must not push anything"
+        );
+    }
+
+    #[test]
+    fn test_reward_leader_lookahead_follows_observed_slots() {
+        use {
+            solana_epoch_schedule::EpochSchedule,
+            solana_leader_schedule::{FixedSchedule, LeaderSchedule, SlotLeader},
+            std::num::NonZeroUsize,
+        };
+        let (bank_forks, cluster_info, node_pubkeys) = create_bank_forks_and_cluster_info(3, 0, 0);
+        let my_identity = cluster_info.id();
+        let near = node_pubkeys[0];
+        let later = node_pubkeys[1];
+        let banks = bank_forks.read().unwrap().sharable_banks();
+        let mut schedule = LeaderScheduleCache::new(EpochSchedule::without_warmup(), &banks.root());
+        let mut slot_leaders = vec![
+            SlotLeader {
+                id: my_identity,
+                vote_address: Pubkey::new_unique()
+            };
+            512
+        ];
+        slot_leaders[8].id = near;
+        slot_leaders[260].id = later;
+        schedule.set_fixed_leader_schedule(Some(FixedSchedule {
+            leader_schedule: Arc::new(LeaderSchedule::new_from_schedule(
+                slot_leaders,
+                NonZeroUsize::MIN,
+            )),
+        }));
+        let (sender, receiver) = empty_peer_list_channel();
+        let clock = SharedAlpenglowSlotClock::default();
+        let updater = PeerListUpdater::new(
+            banks,
+            sender,
+            Arc::default(),
+            Arc::new(MigrationStatus::post_migration_status()),
+            Some((Arc::new(schedule), clock.clone())),
+        );
+        updater.refresh_peer_list(&cluster_info, &my_identity);
+        assert_eq!(
+            receiver.borrow().upcoming_reward_leaders,
+            HashSet::from([near])
+        );
+        clock.update(256, Instant::now(), Duration::from_millis(200));
+        updater.refresh_peer_list(&cluster_info, &my_identity);
+        assert_eq!(
+            receiver.borrow().upcoming_reward_leaders,
+            HashSet::from([later])
         );
     }
 

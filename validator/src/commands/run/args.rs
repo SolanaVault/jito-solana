@@ -887,6 +887,22 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
     .arg(jito_args::shred_receiver_address())
     .arg(jito_args::shred_retransmit_receiver_address())
     .arg(
+        Arg::with_name("shred_retransmit_receiver_address_fast")
+            .long("shred-retransmit-receiver-address-fast")
+            .value_name("SHRED_RETRANSMIT_RECEIVER_ADDRESS_FAST")
+            .takes_value(true)
+            .multiple(true)
+            .help(
+                "Validator will immediately mirror unverified data shreds received on TVU to \
+                 these addresses after each recv_mmsg call, before receive coalescing, filtering, \
+                 deduplication, or signature verification. Coding shreds and repair responses are \
+                 not mirrored. Pass this flag multiple times or use comma-separated entries; each \
+                 entry may be ip:port or host:port. Hostnames resolve to IPv4 addresses only. Up \
+                 to 32 unique addresses are allowed. Pass empty string as the only value to \
+                 disable.",
+            ),
+    )
+    .arg(
         Arg::with_name("disable_multicast_shred_check")
             .long("disable-multicast-shred-check")
             .takes_value(false)
@@ -952,6 +968,25 @@ mod tests {
             path::PathBuf,
         },
     };
+
+    #[test]
+    fn test_xdp_votor_duplicate_public_flag() {
+        let defaults = crate::cli::DefaultArgs::default();
+        let app = || add_args(clap::App::new("agave-validator"), &defaults);
+        let matches = app().get_matches_from(vec!["agave-validator"]);
+        assert!(!matches.is_present("xdp_votor_duplicate_public"));
+        let matches =
+            app().get_matches_from(vec!["agave-validator", "--xdp-votor-duplicate-public"]);
+        assert!(matches.is_present("xdp_votor_duplicate_public"));
+        let error = app()
+            .get_matches_from_safe(vec![
+                "agave-validator",
+                "--xdp-votor-duplicate-public",
+                "--no-xdp",
+            ])
+            .unwrap_err();
+        assert_eq!(error.kind, clap::ErrorKind::ArgumentConflict);
+    }
 
     impl Default for RunArgs {
         fn default() -> Self {

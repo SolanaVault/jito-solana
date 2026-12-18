@@ -317,7 +317,12 @@ pub fn execute(
         };
         capabilities::restrict(config.primordial_caps, needs_sys_nice, xdp_mode, || {
             xdp_transmit_config.map(|xdp_config| {
-                xdp::build_xdp_transmit_setup(xdp_config, &node.bind_ip_addrs, exit.clone())
+                xdp::build_xdp_transmit_setup(
+                    xdp_config,
+                    &node.bind_ip_addrs,
+                    matches.is_present("xdp_votor_duplicate_public"),
+                    exit.clone(),
+                )
             })
         })?
         .transpose()?
@@ -544,6 +549,8 @@ pub fn execute(
     let shred_receiver_addresses = parse_receiver_addresses("shred_receiver_address")?;
     let shred_retransmit_receiver_addresses =
         parse_receiver_addresses("shred_retransmit_receiver_address")?;
+    let shred_retransmit_receiver_addresses_fast =
+        parse_receiver_addresses("shred_retransmit_receiver_address_fast")?;
 
     let mut validator_config = ValidatorConfig {
         log_config,
@@ -673,6 +680,7 @@ pub fn execute(
         block_engine_config,
         shred_receiver_addresses,
         shred_retransmit_receiver_addresses,
+        shred_retransmit_receiver_addresses_fast,
         multicast_receiver_address: Arc::new(ArcSwap::from_pointee(None)),
         tip_manager_config,
         bam_url,

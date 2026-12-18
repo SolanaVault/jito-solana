@@ -111,6 +111,25 @@ impl solana_sanitize::Sanitize for CrdsFilter {
 }
 
 impl CrdsFilter {
+    // Cover every hash partition rather than sampling: the sought contact's
+    // hash is unknown. Only the infrequent, bounded recovery probe uses this.
+    pub(crate) fn contact_recovery_filters(max_bytes: usize) -> Vec<Self> {
+        let max_bits = (max_bytes * 8) as f64;
+        let max_items = Self::max_items(max_bits, FALSE_RATE, KEYS);
+        let mask_bits = Self::mask_bits(MIN_NUM_BLOOM_ITEMS as f64, max_items);
+        let count = 1usize.checked_shl(mask_bits).unwrap_or(usize::MAX);
+        if count > 128 {
+            return Vec::new();
+        }
+        (0..count)
+            .map(|index| Self {
+                filter: Bloom::random(max_items as usize, FALSE_RATE, max_bits as usize),
+                mask: Self::compute_mask(index as u64, mask_bits),
+                mask_bits,
+            })
+            .collect()
+    }
+
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
     pub(crate) fn mask(&self) -> u64 {
@@ -844,6 +863,26 @@ pub(crate) mod tests {
         for _ in 0..10 {
             let hash = Hash::new_unique();
             assert!(filter.test_mask(&hash));
+        }
+    }
+
+    #[test]
+    fn recovery_filters_cover_every_partition_with_valid_wire_budget() {
+        use solana_sanitize::Sanitize;
+        let keypair = Keypair::new();
+        let contact = ContactInfo::new(keypair.pubkey(), timestamp(), 42);
+        let caller = CrdsValue::new(CrdsData::ContactInfo(contact), &keypair);
+        let filters = CrdsFilter::contact_recovery_filters(get_max_bloom_filter_bytes(&caller));
+        assert!(!filters.is_empty());
+        assert!(filters.len() <= 128);
+        for filter in &filters {
+            assert!(filter.sanitize().is_ok());
+            let request = crate::protocol::Protocol::PullRequest(filter.clone(), caller.clone());
+            assert!(wincode::serialize(&request).unwrap().len() <= PACKET_DATA_SIZE);
+        }
+        for _ in 0..1000 {
+            let hash = Hash::new_unique();
+            assert_eq!(filters.iter().filter(|f| f.test_mask(&hash)).count(), 1);
         }
     }
 

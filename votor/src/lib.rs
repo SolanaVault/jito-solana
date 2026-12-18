@@ -9,6 +9,7 @@ pub mod common;
 pub mod consensus_metrics;
 pub mod consensus_pool;
 mod consensus_pool_service;
+pub mod endpoint_recovery;
 pub mod event;
 mod event_handler;
 pub mod peer_list_updater;

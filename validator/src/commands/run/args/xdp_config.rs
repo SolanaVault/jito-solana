@@ -110,6 +110,15 @@ pub(crate) fn args<'a, 'b>() -> Vec<Arg<'a, 'b>> {
                 "CPU cores to reserve for XDP transmit (e.g. \"2-4,7\"). Defaults to 1 \
                  auto-selected core",
             ),
+        Arg::with_name("xdp_votor_duplicate_public")
+            .long("xdp-votor-duplicate-public")
+            .takes_value(false)
+            .conflicts_with("no_xdp")
+            .help(
+                "Also send GRE-routed Votor QUIC packets, including handshakes, over the public \
+                 default route on the same XDP interface. Best-effort extra copy; disabled by \
+                 default",
+            ),
         Arg::with_name("xdp_zero_copy")
             .long("xdp-zero-copy")
             .takes_value(false)

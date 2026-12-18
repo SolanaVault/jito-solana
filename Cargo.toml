@@ -121,6 +121,7 @@ members = [
     "unified-scheduler-pool",
     "validator",
     "vault-mev",
+    "vendor/solana-sha256-hasher",
     "version",
     "vote",
     "votor",
@@ -134,6 +135,8 @@ members = [
 ]
 
 exclude = [
+    "vendor/curve25519-dalek",
+    "vendor/curve25519-dalek-derive",
     "ci/xtask",
     "dev-bins",
     "programs/sbf",
@@ -666,3 +669,7 @@ blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf410
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+# Fixed-size SHA-256 fast path with runtime CPU dispatch.
+solana-sha256-hasher = { path = "vendor/solana-sha256-hasher" }
+curve25519-dalek = { path = "vendor/curve25519-dalek" }
+curve25519-dalek-derive = { path = "vendor/curve25519-dalek-derive" }
