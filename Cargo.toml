@@ -120,6 +120,7 @@ members = [
     "unified-scheduler-logic",
     "unified-scheduler-pool",
     "validator",
+    "vault-mev",
     "version",
     "vote",
     "votor",
@@ -253,6 +254,7 @@ assert_cmd = "2.2.2"
 assert_matches = "1.5.0"
 async-lock = "3.4.2"
 async-trait = "0.1.92"
+atomic-time = "0.1.5"
 atomic-wait = "1.1.0"
 aya = "0.14"
 aya-ebpf = "0.2.1"
@@ -345,6 +347,7 @@ predicates = "3.1"
 pretty-hex = "0.4.2"
 pretty_assertions = "1.4.1"
 prio-graph = "0.3.0"
+prometheus = "0.13.4"
 proptest = "1.11"
 prost = "0.14.4"
 prost-types = "0.14.4"
@@ -601,6 +604,7 @@ ur-parse-lib = { version = "1.0.9", default-features = false, features = ["std"]
 ur-registry = { version = "1.0.9", default-features = false, features = ["std"] }
 uriparse = "0.6.4"
 url = "2.5.9"
+vault-mev = { path = "vault-mev" }
 winapi = "0.3.8"
 wincode = { version = "0.6.3", features = ["derive"] }
 winreg = "0.55"
@@ -652,7 +656,11 @@ lto = "fat"
 codegen-units = 1
 
 [patch.crates-io]
+# Allow Vault control sockets beside the control file without changing process defaults.
+ipc-channel = { path = "vendor/ipc-channel" }
 tonic = { git = "https://github.com/jito-foundation/grpc-rust.git", rev = "a545ddc4cde802ad40c6b1b5db716f650b9f4b54" }
+# Keep the upstream 6.0.0 API with pruning statuses for statically linked Vault MEV.
+agave-geyser-plugin-interface = { path = "geyser-plugin-interface" }
 blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
 # for details, see https://github.com/anza-xyz/crossbeam/commit/5ee1c6ec671d94db14ed9238eb99e59a84555aad
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }

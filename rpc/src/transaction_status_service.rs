@@ -277,6 +277,7 @@ impl TransactionStatusService {
                     token_balances,
                     costs,
                     transaction_indexes,
+                    ..
                 },
                 work_id,
             )) => {
@@ -767,6 +768,10 @@ pub(crate) mod tests {
             token_balances,
             costs: vec![Some(123)],
             transaction_indexes: vec![transaction_index],
+            writable_accounts: vec![Vec::new()],
+            is_leader: solana_ledger::blockstore_processor::TransactionLeaderStatus::NotLeader,
+            bundle_id: None,
+            is_last_in_bundle: false,
         };
 
         let test_notifier = Arc::new(TestTransactionNotifier::new());
@@ -880,6 +885,10 @@ pub(crate) mod tests {
             token_balances,
             costs: vec![Some(123), Some(456)],
             transaction_indexes: vec![transaction_index1, transaction_index2],
+            writable_accounts: vec![Vec::new(), Vec::new()],
+            is_leader: solana_ledger::blockstore_processor::TransactionLeaderStatus::NotLeader,
+            bundle_id: None,
+            is_last_in_bundle: false,
         };
 
         let test_notifier = Arc::new(TestTransactionNotifier::new());

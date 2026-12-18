@@ -650,6 +650,7 @@ fn test_handle_new_root() {
         &mut progress,
         None, // snapshot_controller
         None,
+        &None, // slot_status_notifier
         &mut true,
         &mut Vec::new(),
         &drop_bank_sender,
@@ -843,6 +844,7 @@ fn test_handle_new_root_ahead_of_highest_super_majority_root() {
         &mut progress,
         None, // snapshot_controller
         Some(confirmed_root),
+        &None, // slot_status_notifier
         &mut true,
         &mut Vec::new(),
         &drop_bank_sender,
@@ -1112,6 +1114,10 @@ impl SlotStatusNotifierInterface for SlotStatusNotifierForTest {
     fn notify_dead_bank(&self, slot: Slot, _parent: Slot, bank_id: BankId, _error: String) {
         self.dead_slots.lock().unwrap().insert((slot, bank_id));
     }
+
+    fn notify_slots_pruned_predicted(&self, _slots: &[(Slot, Option<Slot>)]) {}
+
+    fn notify_slots_pruned_confirmed(&self, _slots: &[(Slot, Option<Slot>)]) {}
 }
 
 fn make_complete_slot_entries(bank: &BankWithScheduler, txs: Vec<Transaction>) -> Vec<Entry> {

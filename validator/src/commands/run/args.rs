@@ -23,11 +23,22 @@ use {
     solana_send_transaction_service::send_transaction_service::Config as SendTransactionServiceConfig,
     solana_signer::Signer,
     solana_unified_scheduler_pool::DefaultSchedulerPool,
-    std::{collections::HashSet, net::SocketAddr, path::PathBuf},
+    std::{
+        collections::HashSet,
+        net::SocketAddr,
+        path::{Path, PathBuf},
+    },
 };
 
 const EXCLUDE_KEY: &str = "account-index-exclude-key";
 const INCLUDE_KEY: &str = "account-index-include-key";
+
+fn is_absolute_path(value: String) -> std::result::Result<(), String> {
+    Path::new(&value)
+        .is_absolute()
+        .then_some(())
+        .ok_or_else(|| format!("path must be absolute: {value}"))
+}
 
 pub mod account_secondary_indexes;
 pub(super) mod accounts_db_config;
@@ -55,6 +66,8 @@ pub struct RunArgs {
     pub pub_sub_config: PubSubConfig,
     pub send_transaction_service_config: SendTransactionServiceConfig,
     pub filter_keys: HashSet<Pubkey>,
+    /// Presence enables the statically linked vault-mev service.
+    pub vault_mev_config: Option<PathBuf>,
 }
 
 impl FromClapArgMatches for RunArgs {
@@ -127,6 +140,7 @@ impl FromClapArgMatches for RunArgs {
             } else {
                 HashSet::new()
             },
+            vault_mev_config: matches.value_of("vault_mev_config").map(PathBuf::from),
         })
     }
 }
@@ -671,6 +685,17 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("Еnable Geyser interface even if no Geyser configs are specified."),
     )
     .arg(
+        Arg::with_name("vault_mev_config")
+            .long("vault-mev-config")
+            .value_name("FILE")
+            .takes_value(true)
+            .validator(is_absolute_path)
+            .help(
+                "Path to the vault-mev service configuration file; enables the statically linked \
+                 vault-mev service",
+            ),
+    )
+    .arg(
         Arg::with_name("poh_pinned_cpu_core")
             .long("poh-pinned-cpu-core")
             .takes_value(true)
@@ -961,6 +986,7 @@ mod tests {
                 },
                 send_transaction_service_config: SendTransactionServiceConfig::default(),
                 filter_keys: HashSet::new(),
+                vault_mev_config: None,
             }
         }
     }
@@ -980,6 +1006,7 @@ mod tests {
                 pub_sub_config: self.pub_sub_config.clone(),
                 send_transaction_service_config: self.send_transaction_service_config.clone(),
                 filter_keys: self.filter_keys.clone(),
+                vault_mev_config: self.vault_mev_config.clone(),
             }
         }
     }
@@ -1122,6 +1149,43 @@ mod tests {
             default_run_args,
             vec!["--filter-keys", "not-a-pubkey"],
         );
+    }
+
+    #[test]
+    fn verify_vault_mev_args() {
+        let default_run_args = RunArgs::default();
+        verify_args_struct_by_command_run_with_identity_setup(
+            default_run_args.clone(),
+            vec![],
+            default_run_args.clone(),
+        );
+
+        let config_path = "/absolute/path/vault-mev.json";
+        let expected_args = RunArgs {
+            vault_mev_config: Some(PathBuf::from(config_path)),
+            ..default_run_args.clone()
+        };
+        verify_args_struct_by_command_run_with_identity_setup(
+            default_run_args.clone(),
+            vec!["--vault-mev-config", config_path],
+            expected_args,
+        );
+
+        verify_args_struct_by_command_run_is_error_with_identity_setup(
+            default_run_args.clone(),
+            vec!["--vault-mev-config", "relative-vault-mev.json"],
+        );
+
+        for old_flag in [
+            ["--enable-vault-", "mev"].concat(),
+            ["--vault-mev-", "plugin"].concat(),
+            ["--vault-mev-", "plugin-config"].concat(),
+        ] {
+            verify_args_struct_by_command_run_is_error_with_identity_setup(
+                default_run_args.clone(),
+                vec![old_flag.as_str(), config_path],
+            );
+        }
     }
 
     #[test]

@@ -179,7 +179,7 @@ fn test_simulate_transactions_unchecked_with_pre_accounts_does_not_populate_glob
     let sanitized = RuntimeTransaction::from_transaction_for_tests(transaction);
 
     let simulation_results = bank.simulate_transactions_unchecked_with_pre_accounts(
-        &[sanitized],
+        std::slice::from_ref(&sanitized),
         &vec![vec![]],
         &vec![vec![]],
         None,
@@ -190,6 +190,21 @@ fn test_simulate_transactions_unchecked_with_pre_accounts_does_not_populate_glob
         Ok(()),
         "simulation should execute successfully with a valid program",
     );
+
+    let mut simulation_cache = SimulationProgramCache::new(8, usize::MAX);
+    for _ in 0..2 {
+        let results = bank
+            .simulate_transactions_unchecked_with_pre_accounts_and_simulation_program_cache(
+                std::slice::from_ref(&sanitized),
+                &vec![vec![]],
+                &vec![vec![]],
+                None,
+                &mut simulation_cache,
+            );
+        assert_eq!(results[0].1.result, Ok(()));
+    }
+    assert_eq!(simulation_cache.miss_count(), 1);
+    assert_eq!(simulation_cache.hit_count(), 1);
 
     assert_eq!(
         program_cache_state(&bank, &program_key),
@@ -354,4 +369,74 @@ fn test_simulate_bundle_close_tombstone_applies_to_later_simulated_invoke() {
         )),
     );
     assert_eq!(program_cache_state(&bank, &program_key), (1, true));
+}
+
+#[test]
+fn test_isolated_simulation_program_cache_invalidates_upgraded_programdata() {
+    let (genesis_config, mint_keypair) =
+        tests::create_genesis_config_no_tx_fee(10 * LAMPORTS_PER_SOL);
+    let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    goto_end_of_slot(root_bank.clone());
+    let bank = tests::new_from_parent_with_fork_next_slot(root_bank, bank_forks.as_ref());
+
+    let program_key = Pubkey::new_unique();
+    store_loader_v3_program(
+        &bank,
+        &program_key,
+        bank.slot().saturating_sub(1),
+        None,
+        NOOP_PROGRAM,
+    );
+
+    let transaction = Transaction::new(
+        &[&mint_keypair],
+        Message::new(
+            &[Instruction::new_with_bytes(program_key, &[], Vec::new())],
+            Some(&mint_keypair.pubkey()),
+        ),
+        bank.last_blockhash(),
+    );
+    let sanitized = RuntimeTransaction::from_transaction_for_tests(transaction);
+    let requested_accounts = vec![vec![]];
+    let mut simulation_program_cache =
+        solana_svm::program_loader::SimulationProgramCache::new(8, usize::MAX);
+
+    for _ in 0..2 {
+        let results = bank
+            .simulate_transactions_unchecked_with_pre_accounts_and_simulation_program_cache(
+                std::slice::from_ref(&sanitized),
+                &requested_accounts,
+                &requested_accounts,
+                None,
+                &mut simulation_program_cache,
+            );
+        assert_eq!(results[0].1.result, Ok(()));
+    }
+    assert_eq!(simulation_program_cache.miss_count(), 1);
+    assert_eq!(simulation_program_cache.hit_count(), 1);
+
+    store_loader_v3_program(
+        &bank,
+        &program_key,
+        bank.slot().saturating_sub(1),
+        None,
+        &[0; 123],
+    );
+    let results = bank
+        .simulate_transactions_unchecked_with_pre_accounts_and_simulation_program_cache(
+            std::slice::from_ref(&sanitized),
+            &requested_accounts,
+            &requested_accounts,
+            None,
+            &mut simulation_program_cache,
+        );
+    assert_eq!(
+        results[0].1.result,
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::UnsupportedProgramId,
+        )),
+    );
+    assert_eq!(simulation_program_cache.miss_count(), 2);
+    assert_eq!(simulation_program_cache.hit_count(), 1);
 }

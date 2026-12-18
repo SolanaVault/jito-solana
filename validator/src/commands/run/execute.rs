@@ -39,12 +39,14 @@ use {
         snapshot_packager_service::SnapshotPackagerService,
         system_monitor_service::SystemMonitorService,
         tip_manager::{TipDistributionAccountConfig, TipManagerConfig},
+        tx_submit_api,
         validator::{
             BlockProductionMethod, BlockVerificationMethod, SchedulerPacing, Validator,
             ValidatorConfig, ValidatorLogConfig, ValidatorStartProgress,
         },
     },
     solana_genesis_utils::MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,
+    solana_geyser_plugin_manager::BuiltinGeyserPluginFactory,
     solana_gossip::{
         cluster_info::{DEFAULT_CONTACT_SAVE_INTERVAL_MILLIS, NodeConfig},
         contact_info::ContactInfo,
@@ -72,11 +74,12 @@ use {
         io,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         num::{NonZeroU64, NonZeroUsize},
-        path::PathBuf,
+        path::{Path, PathBuf},
         str::{self, FromStr},
         sync::{Arc, RwLock, atomic::AtomicBool},
         time::Duration,
     },
+    vault_mev::{VaultMevGeyserAdapter, VaultMevService},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +110,7 @@ pub fn execute(
     })?;
     let mut ledger_lock = ledger_lockfile(&ledger_path);
     let _ledger_write_guard = lock_ledger(&ledger_path, &mut ledger_lock);
+    let vault_mev_config_path = run_args.vault_mev_config.clone();
 
     let num_threads = cli::thread_args::parse_num_threads_args(matches);
     let cli::thread_args::NumThreadConfig {
@@ -455,8 +459,11 @@ pub fn execute(
     } else {
         None
     };
+    // The built-in vault-mev adapter also starts a GeyserPluginService, so the
+    // admin plugin-manager RPC (plugin list/load/unload) must be wired for it.
     let starting_with_geyser_plugins: bool = on_start_geyser_plugin_config_files.is_some()
-        || matches.is_present("geyser_plugin_always_enabled");
+        || matches.is_present("geyser_plugin_always_enabled")
+        || vault_mev_config_path.is_some();
 
     let account_paths: Vec<PathBuf> =
         if let Ok(account_paths) = values_t!(matches, "account_paths", String) {
@@ -561,6 +568,7 @@ pub fn execute(
         },
         rpc_config: run_args.json_rpc_config,
         on_start_geyser_plugin_config_files,
+        builtin_geyser_plugin_factories: Vec::new(),
         geyser_plugin_always_enabled: matches.is_present("geyser_plugin_always_enabled"),
         rpc_addrs: value_t!(matches, "rpc_port", u16).ok().map(|rpc_port| {
             (
@@ -669,6 +677,8 @@ pub fn execute(
         tip_manager_config,
         bam_url,
         disable_multicast_shred_check: matches.is_present("disable_multicast_shred_check"),
+        // Finalized by `initialize_vault_mev` before Validator construction.
+        track_transaction_indexes_for_vault_mev: false,
     };
 
     storage::prepare(
@@ -810,6 +820,13 @@ pub fn execute(
         return Ok(());
     }
 
+    // The validator owns the statically linked vault service for the entire
+    // runtime. Construct it before Validator so its built-in Geyser adapter is
+    // present when notification observers are selected. The factory creates a
+    // manager-owned adapter and never stores a loaded-plugin Arc in config.
+    let vault_mev_service =
+        initialize_vault_mev(vault_mev_config_path.as_deref(), &mut validator_config)?;
+
     // Bootstrap code above pushes a contact-info with more recent timestamp to
     // gossip. If the node is staked the contact-info lingers in gossip causing
     // false duplicate nodes error.
@@ -834,31 +851,160 @@ pub fn execute(
         xdp_transmit_setup,
         extra_bank_notification_senders,
         exit,
-    )
-    .map_err(|err| format!("{err:?}"))?;
+    );
+    let run_result = match validator {
+        Ok(validator) => match tip_router::start(tip_router_service_setup, tip_router_exit) {
+            Ok(tip_router_service) => {
+                let result =
+                    run_validator(validator, vault_mev_service.as_ref(), init_complete_file);
+                tip_router::join(tip_router_service);
+                result
+            }
+            Err(err) => {
+                validator.close();
+                Err(format!("{err}"))
+            }
+        },
+        Err(err) => Err(format!("{err:?}")),
+    };
+    let shutdown_result = vault_mev_service
+        .as_deref()
+        .map_or(Ok(()), shutdown_vault_mev);
+    match (run_result, shutdown_result) {
+        (Ok(()), Ok(())) => {}
+        (Ok(()), Err(shutdown_err)) => return Err(shutdown_err.into()),
+        (Err(err), Ok(())) => return Err(err.into()),
+        (Err(err), Err(shutdown_err)) => return Err(format!("{err}; {shutdown_err}").into()),
+    }
+    info!("Validator exiting...");
 
-    let tip_router_service = match tip_router::start(tip_router_service_setup, tip_router_exit) {
-        Ok(service) => service,
-        Err(err) => {
+    Ok(())
+}
+
+/// Drive the constructed validator to completion. Failures close the validator
+/// and return here rather than exiting `execute` directly, so the caller's
+/// vault-mev shutdown always runs exactly once.
+fn run_validator(
+    validator: Validator,
+    vault_mev_service: Option<&Arc<VaultMevService>>,
+    init_complete_file: Option<&str>,
+) -> std::result::Result<(), String> {
+    if let Some(service) = vault_mev_service {
+        let setup_result = (|| {
+            let api = tx_submit_api::validator_tx_api()
+                .ok_or_else(|| "validator tx-submit API was not initialized".to_string())?;
+            service
+                .attach_tx_api(api)
+                .map_err(|err| format!("failed to attach vault-mev tx-submit API: {err}"))?;
+            service
+                .install_transaction_hooks()
+                .map_err(|err| format!("failed to install vault-mev transaction hooks: {err}"))?;
+            Ok::<(), String>(())
+        })();
+        if let Err(err) = setup_result {
             validator.close();
             return Err(err);
         }
-    };
+    }
+
     if let Some(filename) = init_complete_file
         && let Err(err) = File::create(filename)
     {
         validator.close();
-        tip_router::join(tip_router_service);
-        return Err(format!("unable to create {filename}: {err}").into());
+        return Err(format!("unable to create {filename}: {err}"));
     }
     info!("Validator initialized");
-    let listen_result = validator.listen_for_signals();
+    let result = validator.listen_for_signals();
     validator.close();
-    tip_router::join(tip_router_service);
-    info!("Validator exiting");
-    listen_result?;
+    result.map_err(|err| err.to_string())
+}
 
-    Ok(())
+fn shutdown_vault_mev(service: &VaultMevService) -> std::result::Result<(), String> {
+    service.shutdown();
+    service
+        .join()
+        .map_err(|_| "vault-mev worker thread panicked during shutdown".to_string())
+}
+
+fn initialize_vault_mev(
+    config_path: Option<&Path>,
+    validator_config: &mut ValidatorConfig,
+) -> Result<Option<Arc<VaultMevService>>, Box<dyn std::error::Error>> {
+    validator_config.track_transaction_indexes_for_vault_mev = config_path.is_some();
+    let Some(config_path) = config_path else {
+        return Ok(None);
+    };
+    let service = VaultMevService::from_config(config_path).map_err(|err| {
+        format!(
+            "Failed to initialize vault-mev from {}: {err}",
+            config_path.display()
+        )
+    })?;
+    let adapter_service = Arc::clone(&service);
+    let factory: BuiltinGeyserPluginFactory =
+        Arc::new(move || Box::new(VaultMevGeyserAdapter::new(Arc::clone(&adapter_service))));
+    validator_config
+        .builtin_geyser_plugin_factories
+        .push(factory);
+    Ok(Some(service))
+}
+
+#[cfg(test)]
+mod vault_mev_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_vault_mev_has_no_runtime_side_effects() {
+        let mut validator_config = ValidatorConfig::default_for_test();
+        validator_config.track_transaction_indexes_for_vault_mev = true;
+        let service = initialize_vault_mev(None, &mut validator_config).unwrap();
+
+        assert!(service.is_none());
+        assert!(!validator_config.track_transaction_indexes_for_vault_mev);
+        assert!(validator_config.builtin_geyser_plugin_factories.is_empty());
+        assert!(
+            validator_config
+                .on_start_geyser_plugin_config_files
+                .is_none()
+        );
+        assert!(!validator_config.geyser_plugin_always_enabled);
+    }
+
+    #[test]
+    fn enabled_vault_mev_sets_tracking_and_builtin_factory_before_validator_start() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let control_path = temp_dir.path().join("vault-control");
+        let config_path = temp_dir.path().join("vault.json5");
+        std::fs::write(
+            &config_path,
+            format!(
+                "{{ ipc_control_path: {control_path:?}, metrics_port: null, get_account_socket: \
+                 {{ enabled: false }} }}"
+            ),
+        )
+        .unwrap();
+
+        let mut validator_config = ValidatorConfig::default_for_test();
+        let service = initialize_vault_mev(Some(&config_path), &mut validator_config)
+            .unwrap()
+            .unwrap();
+
+        assert!(validator_config.track_transaction_indexes_for_vault_mev);
+        assert_eq!(validator_config.builtin_geyser_plugin_factories.len(), 1);
+        assert!(
+            validator_config
+                .on_start_geyser_plugin_config_files
+                .is_none()
+        );
+        assert!(!validator_config.geyser_plugin_always_enabled);
+        assert_eq!(
+            validator_config.builtin_geyser_plugin_factories[0]().name(),
+            "vault-mev"
+        );
+
+        shutdown_vault_mev(&service).unwrap();
+        assert!(!control_path.exists());
+    }
 }
 
 // This function is duplicated in ledger-tool/src/main.rs...

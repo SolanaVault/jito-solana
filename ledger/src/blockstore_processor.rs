@@ -2,6 +2,10 @@
 use qualifier_attr::qualifiers;
 #[cfg(any(test, feature = "dev-context-only-utils"))]
 use solana_entry::entry::{Entry, entry_views_for_tests};
+pub use solana_runtime::transaction_execution::{
+    TransactionAccountInfo, TransactionLeaderStatus, TransactionStatusBatch,
+    TransactionStatusMessage, TransactionStatusSender,
+};
 use {
     crate::{
         block_error::BlockError,
@@ -26,6 +30,7 @@ use {
     rayon::ThreadPool,
     scopeguard::defer,
     smallvec::SmallVec,
+    solana_account::{AccountSharedData, ReadableAccount},
     solana_accounts_db::{
         account_locks::{TransactionAccountLockLimits, validate_account_locks},
         accounts_db::AccountsDbConfig,
@@ -54,16 +59,21 @@ use {
         runtime_config::RuntimeConfig,
         snapshot_controller::SnapshotController,
         transaction_execution::{
-            TransactionHistoryPurgeInput, TransactionHistoryPurgeSource, TransactionStatusSender,
+            TransactionHistoryPurgeInput, TransactionHistoryPurgeSource,
             TransactionStatusSenderError,
         },
         vote_sender_types::{ReplayVoteMessage, ReplayVoteSender},
     },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_shred_version::compute_shred_version,
+    solana_svm::{
+        transaction_commit_result::{CommittedTransaction, TransactionCommitResult},
+        transaction_execution_result::TransactionLoadedAccountsStats,
+        transaction_processing_result::{ProcessedTransaction, TransactionProcessingResult},
+    },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings, report_execute_timings},
-    solana_svm_transaction::svm_message::SVMMessage,
-    solana_transaction::TransactionVerificationMode,
+    solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
+    solana_transaction::{TransactionVerificationMode, sanitized::SanitizedTransaction},
     solana_transaction_error::{TransactionError, TransactionResult as Result},
     solana_vote::{vote_account::VoteAccountsHashMap, vote_parser::is_valid_vote_only_transaction},
     std::{
@@ -76,7 +86,7 @@ use {
         result,
         sync::{
             Arc, OnceLock, RwLock,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -110,6 +120,182 @@ fn transaction_hash_verify_thread_pool() -> &'static ThreadPool {
             .build()
             .expect("new transaction hash verify rayon threadpool")
     })
+}
+
+/// Direct callback for transaction-with-accounts notifications.
+/// This bypasses the channel-based approach for better performance.
+pub type TransactionWithAccountsNotifyFn = Box<dyn Fn(TransactionWithAccountsBatch) + Send + Sync>;
+pub type TransactionWithAccountsShouldNotifyFn = Box<dyn Fn() -> bool + Send + Sync>;
+pub type TransactionWithAccountsFilterVersionFn = Box<dyn Fn() -> u64 + Send + Sync>;
+pub type TransactionWithAccountsAccountFilterFn =
+    Box<dyn Fn(u64, &Pubkey, &AccountSharedData) -> bool + Send + Sync>;
+
+pub struct TransactionWithAccountsHooks {
+    pub notifier: TransactionWithAccountsNotifyFn,
+    pub should_notify: TransactionWithAccountsShouldNotifyFn,
+    pub filter_version: TransactionWithAccountsFilterVersionFn,
+    pub account_filter: TransactionWithAccountsAccountFilterFn,
+}
+
+static TRANSACTION_WITH_ACCOUNTS_HOOKS: OnceLock<TransactionWithAccountsHooks> = OnceLock::new();
+static TX_WITH_ACCOUNTS_SOURCE_BATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically register the complete direct transaction-with-accounts hook set.
+/// This must be called exactly once during validator startup.
+pub fn install_transaction_with_accounts_hooks(
+    hooks: TransactionWithAccountsHooks,
+) -> std::result::Result<(), &'static str> {
+    TRANSACTION_WITH_ACCOUNTS_HOOKS
+        .set(hooks)
+        .map_err(|_| "transaction-with-accounts hooks are already installed")?;
+    info!("blockstore_processor: transaction-with-accounts hooks installed successfully");
+    Ok(())
+}
+
+pub fn transaction_with_accounts_sender_is_set() -> bool {
+    TRANSACTION_WITH_ACCOUNTS_HOOKS.get().is_some()
+}
+
+pub fn transaction_with_accounts_notifications_enabled() -> bool {
+    TRANSACTION_WITH_ACCOUNTS_HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.should_notify)())
+}
+
+pub fn transaction_with_accounts_filter_version() -> u64 {
+    TRANSACTION_WITH_ACCOUNTS_HOOKS
+        .get()
+        .map(|hooks| (hooks.filter_version)())
+        .unwrap_or(0)
+}
+
+fn transaction_with_accounts_account_matches(
+    filter_version: u64,
+    pubkey: &Pubkey,
+    account: &AccountSharedData,
+) -> bool {
+    TRANSACTION_WITH_ACCOUNTS_HOOKS
+        .get()
+        .map(|hooks| (hooks.account_filter)(filter_version, pubkey, account))
+        .unwrap_or(true)
+}
+
+/// Notify the registered callback about a transaction batch.
+/// This is called directly without going through a channel.
+pub fn send_transaction_with_accounts_batch(batch: TransactionWithAccountsBatch) {
+    if let Some(hooks) = TRANSACTION_WITH_ACCOUNTS_HOOKS.get() {
+        (hooks.notifier)(batch);
+    }
+}
+
+pub fn next_tx_with_accounts_source_batch_seq() -> u64 {
+    TX_WITH_ACCOUNTS_SOURCE_BATCH_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn collect_writable_account_infos(
+    transaction: &SanitizedTransaction,
+    processed_tx: Option<&ProcessedTransaction>,
+    filter_version: u64,
+) -> Vec<TransactionAccountInfo> {
+    let Some(ProcessedTransaction::Executed(executed_tx)) = processed_tx else {
+        return Vec::new();
+    };
+    if executed_tx.execution_details.status.is_err() {
+        return Vec::new();
+    }
+
+    // Get accounts from the loaded transaction - these are the post-execution state
+    let accounts = &executed_tx.loaded_transaction.accounts;
+    let touched_flags = &executed_tx.loaded_transaction.touched_flags;
+    debug_assert_eq!(accounts.len(), touched_flags.len());
+
+    let mut writable_accounts = Vec::new();
+    let len = accounts.len().min(touched_flags.len());
+    for (index, (pubkey, account)) in accounts.iter().take(len).enumerate() {
+        if !transaction.is_writable(index) {
+            continue;
+        }
+        if !touched_flags[index] {
+            continue;
+        }
+        // Skip invoked program accounts (unless they're also instruction accounts)
+        if transaction.is_invoked(index) && !transaction.is_instruction_account(index) {
+            continue;
+        }
+        if !transaction_with_accounts_account_matches(filter_version, pubkey, account) {
+            continue;
+        }
+        writable_accounts.push(TransactionAccountInfo {
+            pubkey: *pubkey,
+            account: account.clone(),
+        });
+    }
+    writable_accounts
+}
+
+pub fn build_commit_results_from_processing_results(
+    processing_results: &[TransactionProcessingResult],
+) -> Vec<TransactionCommitResult> {
+    processing_results
+        .iter()
+        .map(|processing_result| {
+            let processed_tx = match processing_result {
+                Ok(processed_tx) => processed_tx,
+                Err(err) => return Err(err.clone()),
+            };
+
+            let executed_units = processed_tx.executed_units();
+            let loaded_accounts_data_size = processed_tx.loaded_accounts_data_size();
+
+            match processed_tx {
+                ProcessedTransaction::Executed(executed_tx) => {
+                    let successful = executed_tx.was_successful();
+                    let execution_details = &executed_tx.execution_details;
+                    let loaded_transaction = &executed_tx.loaded_transaction;
+                    let loaded_accounts = &loaded_transaction.accounts;
+                    let fee_payer_post_balance = if successful {
+                        loaded_accounts[0].1.lamports()
+                    } else {
+                        loaded_transaction
+                            .rollback_accounts
+                            .fee_payer()
+                            .1
+                            .lamports()
+                    };
+
+                    Ok(CommittedTransaction {
+                        status: execution_details.status.clone(),
+                        log_messages: None,
+                        inner_instructions: None,
+                        return_data: None,
+                        executed_units,
+                        fee_details: loaded_transaction.fee_details,
+                        loaded_account_stats: TransactionLoadedAccountsStats {
+                            loaded_accounts_count: loaded_accounts.len(),
+                            loaded_accounts_data_size,
+                        },
+                        fee_payer_post_balance: Some(fee_payer_post_balance),
+                    })
+                }
+                ProcessedTransaction::FeesOnly(fees_only_tx) => Ok(CommittedTransaction {
+                    status: Err(fees_only_tx.load_error.clone()),
+                    log_messages: None,
+                    inner_instructions: None,
+                    return_data: None,
+                    executed_units,
+                    fee_details: fees_only_tx.fee_details,
+                    loaded_account_stats: TransactionLoadedAccountsStats {
+                        loaded_accounts_count: fees_only_tx.rollback_accounts.count(),
+                        loaded_accounts_data_size,
+                    },
+                    fee_payer_post_balance: Some(
+                        fees_only_tx.rollback_accounts.fee_payer().1.lamports(),
+                    ),
+                }),
+                ProcessedTransaction::NoOp(no_op_tx) => Err(no_op_tx.validation_error.clone()),
+            }
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -2548,6 +2734,109 @@ pub fn process_single_slot(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxWithAccountsProducerSource {
+    ReplayBlockstore,
+    LeaderUnifiedSchedulerEarly,
+    LeaderUnifiedSchedulerCommitter,
+    LeaderBankingEarly,
+    LeaderBankingCommitter,
+    LeaderBundleEarly,
+    LeaderBundleCommitter,
+    TxSubmitApi,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransactionWithAccountsBank {
+    /// Reconstructed from the frozen parent under Alpenglow, never from the child footer.
+    pub executing_clock: Option<solana_clock::Clock>,
+    pub alpenglow: bool,
+    pub block_id: Option<[u8; 32]>,
+    pub parent_block_id: Option<[u8; 32]>,
+    pub bank_id: u64,
+    pub parent_bank_id: Option<u64>,
+    pub parent_slot: Slot,
+    pub clock: solana_clock::Clock,
+}
+
+impl TransactionWithAccountsBank {
+    pub fn from_bank(bank: &Bank) -> Self {
+        // Squash may detach the parent concurrently. Capture one Arc for every field so
+        // the Clock, parent id and block id cannot describe different ancestry snapshots.
+        let parent = bank.parent();
+        let clock = bank.clock();
+        let valid_clock = clock.slot == bank.slot()
+            && clock.epoch == bank.epoch()
+            && clock.leader_schedule_epoch
+                == bank.epoch_schedule().get_leader_schedule_epoch(bank.slot());
+        let executing_clock = if !valid_clock {
+            None
+        } else if bank.is_alpenglow() {
+            parent.as_ref().and_then(|parent| {
+                let parent_clock = parent.clock();
+                if !parent.is_frozen()
+                    || parent_clock.slot != parent.slot()
+                    || parent_clock.epoch != parent.epoch()
+                    || parent_clock.leader_schedule_epoch
+                        != parent
+                            .epoch_schedule()
+                            .get_leader_schedule_epoch(parent.slot())
+                {
+                    return None;
+                }
+                Some(solana_clock::Clock {
+                    unix_timestamp: parent_clock.unix_timestamp,
+                    epoch_start_timestamp: if parent.epoch() != bank.epoch() {
+                        parent_clock.unix_timestamp
+                    } else {
+                        parent_clock.epoch_start_timestamp
+                    },
+                    ..clock.clone()
+                })
+            })
+        } else {
+            Some(clock.clone())
+        };
+        Self {
+            executing_clock,
+            alpenglow: bank.is_alpenglow(),
+            block_id: bank.block_id().map(|id| *id.as_bytes()),
+            parent_block_id: parent
+                .as_ref()
+                .and_then(|p| p.block_id())
+                .map(|id| *id.as_bytes()),
+            bank_id: bank.bank_id().into(),
+            parent_bank_id: parent.as_ref().map(|p| p.bank_id().into()),
+            parent_slot: bank.parent_slot(),
+            clock,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TransactionWithAccountsBatch {
+    pub bank: Option<TransactionWithAccountsBank>,
+    pub slot: Slot,
+    pub unix_timestamp: solana_clock::UnixTimestamp,
+    pub transactions: Vec<SanitizedTransaction>,
+    pub commit_results: Vec<TransactionCommitResult>,
+    pub writable_accounts: Vec<Vec<TransactionAccountInfo>>,
+    pub account_filter_version: u64,
+    pub transaction_index: Vec<Option<usize>>,
+    pub is_leader: TransactionLeaderStatus,
+    pub bundle_id: Option<String>,
+    pub is_last_in_bundle: bool,
+    pub source_batch_seq: u64,
+    pub producer_source: TxWithAccountsProducerSource,
+    pub producer_recorded_at_ms: u64,
+    pub producer_sent_at_ms: u64,
+    pub replay_commit_to_cost_gate_us: Option<u64>,
+    pub replay_cost_gate_to_notifier_us: Option<u64>,
+    pub replay_entry_index: Option<u64>,
+    pub unified_scheduler_task_id: Option<u64>,
+    pub unified_scheduler_thread_id: Option<u64>,
+}
+
 // used for tests only
 pub fn fill_blockstore_slot_with_ticks(
     blockstore: &Blockstore,
@@ -2669,6 +2958,50 @@ pub mod tests {
                 bitmap: vec![],
             },
         })
+    }
+
+    #[test]
+    fn test_transaction_bank_context_keeps_parent_clock_and_identity_coherent() {
+        let mut genesis = create_genesis_config(10_000);
+        genesis_utils::activate_feature(
+            &mut genesis.genesis_config,
+            agave_feature_set::alpenglow::id(),
+        );
+        let parent = Bank::new_for_tests(&genesis.genesis_config);
+        parent.set_alpenglow_genesis_certificate(&genesis_certificate(Block {
+            slot: 0,
+            block_id: BlockId::new_unique(),
+        }));
+        let forks = BankForks::new_rw_arc(parent);
+        let parent = forks.read().unwrap().root_bank();
+        let child = Bank::new_from_parent(parent.clone(), SlotLeader::default(), 1);
+        assert!(child.is_alpenglow());
+        assert!(parent.is_frozen());
+        let mut footer_clock = child.clock();
+        footer_clock.unix_timestamp = parent.clock().unix_timestamp + 1;
+        let clock_id: Pubkey = "SysvarC1ock11111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let mut account = child.get_account(&clock_id).unwrap();
+        account.set_data_from_slice(&wincode::serialize(&footer_clock).unwrap());
+        child.store_account(&clock_id, &account);
+        let context = TransactionWithAccountsBank::from_bank(&child);
+        assert_eq!(context.parent_bank_id, Some(parent.bank_id().into()));
+        assert_eq!(context.parent_slot, parent.slot());
+        assert_eq!(context.clock.unix_timestamp, footer_clock.unix_timestamp);
+        assert_eq!(
+            context.executing_clock.unwrap().unix_timestamp,
+            parent.clock().unix_timestamp
+        );
+        footer_clock.slot = 999;
+        account.set_data_from_slice(&wincode::serialize(&footer_clock).unwrap());
+        child.store_account(&clock_id, &account);
+        assert!(
+            TransactionWithAccountsBank::from_bank(&child)
+                .executing_clock
+                .is_none(),
+            "a missing or malformed Clock cannot become exact provenance"
+        );
     }
 
     /// Generate a dummy `MigrationStatus` in the `ReadyToEnable` phase

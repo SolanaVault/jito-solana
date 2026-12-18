@@ -8,6 +8,12 @@ use {
     crate::bundle_stage::bundle_account_locker::BundleAccountLocker,
     smallvec::SmallVec,
     solana_accounts_db::accounts::TransactionAccountLocksIterator,
+    solana_ledger::blockstore_processor::{
+        TransactionLeaderStatus, TransactionWithAccountsBatch, TxWithAccountsProducerSource,
+        build_commit_results_from_processing_results, collect_writable_account_infos,
+        next_tx_with_accounts_source_batch_seq, send_transaction_with_accounts_batch,
+        transaction_with_accounts_filter_version, transaction_with_accounts_notifications_enabled,
+    },
     solana_measure::measure_us,
     solana_poh::{
         poh_recorder::PohRecorderError,
@@ -24,10 +30,12 @@ use {
     },
     solana_svm::{
         account_loader::{TransactionCheckResult, fee_payer_load_filter, validate_fee_payer},
+        transaction_commit_result::TransactionCommitResultExtensions,
         transaction_error_metrics::TransactionErrorMetrics,
         transaction_processing_result::TransactionProcessingResultExtensions,
         transaction_processor::{ExecutionRecordingConfig, TransactionProcessingConfig},
     },
+    solana_time_utils::timestamp,
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_vote::vote_parser,
     std::num::Saturating,
@@ -38,7 +46,10 @@ pub const TARGET_NUM_TRANSACTIONS_PER_BATCH: usize = 64;
 
 pub(crate) const ENTRY_OVERHEAD_BYTES: u64 = 48;
 
-const SERIALIZED_ENTRIES_OVERHEAD: u64 = ENTRY_OVERHEAD_BYTES + 8; // Vec<Entry> length
+pub(crate) const SERIALIZED_ENTRY_HEADER_BYTES: u64 = ENTRY_OVERHEAD_BYTES;
+pub(crate) const SERIALIZED_ENTRIES_VEC_BYTES: u64 = 8;
+pub(crate) const SERIALIZED_ENTRIES_OVERHEAD: u64 =
+    SERIALIZED_ENTRY_HEADER_BYTES + SERIALIZED_ENTRIES_VEC_BYTES;
 
 #[derive(Debug)]
 pub struct ExecutionFlags {
@@ -180,6 +191,7 @@ impl Consumer {
             },
             bundle_account_locker,
             revert_on_error,
+            None,
         );
 
         // Accumulate error counters from the initial checks into final results
@@ -223,6 +235,7 @@ impl Consumer {
                 flags,
                 bundle_account_locker,
                 revert_on_error,
+                None,
             );
         }
         // Need to filter out transactions since they were sanitized earlier.
@@ -243,6 +256,7 @@ impl Consumer {
             flags,
             bundle_account_locker,
             revert_on_error,
+            None,
         )
     }
 
@@ -255,6 +269,7 @@ impl Consumer {
         flags: &ExecutionFlags,
         bundle_account_locker: Option<&BundleAccountLocker>,
         revert_on_error: bool,
+        bundle_id: Option<&str>,
     ) -> ProcessTransactionBatchOutput {
         if flags.simulate {
             let batch =
@@ -266,7 +281,13 @@ impl Consumer {
                 cost_model_throttled_transactions_count: 0,
                 cost_model_us: 0,
                 execute_and_commit_transactions_output: self
-                    .execute_and_commit_transactions_locked(bank, &batch, flags, revert_on_error),
+                    .execute_and_commit_transactions_locked(
+                        bank,
+                        &batch,
+                        flags,
+                        revert_on_error,
+                        bundle_id,
+                    ),
             };
         }
 
@@ -334,8 +355,13 @@ impl Consumer {
         // retryable_txs includes AccountInUse, WouldExceedMaxBlockCostLimit
         // WouldExceedMaxAccountCostLimit, WouldExceedMaxVoteCostLimit
         // and WouldExceedMaxAccountDataCostLimit
-        let execute_and_commit_transactions_output =
-            self.execute_and_commit_transactions_locked(bank, &batch, flags, revert_on_error);
+        let execute_and_commit_transactions_output = self.execute_and_commit_transactions_locked(
+            bank,
+            &batch,
+            flags,
+            revert_on_error,
+            bundle_id,
+        );
 
         // Once the accounts are new transactions can enter the pipeline to process them
         let (_, unlock_us) = measure_us!(drop(batch));
@@ -377,10 +403,19 @@ impl Consumer {
         batch: &TransactionBatch<impl TransactionWithMeta>,
         flags: &ExecutionFlags,
         revert_on_error: bool,
+        bundle_id: Option<&str>,
     ) -> ExecuteAndCommitTransactionsOutput {
+        let send_transaction_with_accounts =
+            !flags.simulate && transaction_with_accounts_notifications_enabled();
+        let account_filter_version = if send_transaction_with_accounts {
+            transaction_with_accounts_filter_version()
+        } else {
+            0
+        };
         let transaction_status_sender_enabled =
             !flags.simulate && self.committer.transaction_status_sender_enabled();
         let mut execute_and_commit_timings = LeaderExecuteAndCommitTimings::default();
+        let mut early_tx_with_accounts_sent = false;
 
         let mut error_counters = TransactionErrorMetrics::default();
         let mut retryable_transaction_indexes: Vec<_> = batch
@@ -637,6 +672,83 @@ impl Consumer {
             };
         }
 
+        let producer_recorded_at_ms = timestamp();
+        #[allow(clippy::collapsible_if)]
+        if send_transaction_with_accounts {
+            if starting_transaction_index.is_some() {
+                let transactions = batch
+                    .sanitized_transactions()
+                    .iter()
+                    .map(|tx| tx.as_sanitized_transaction().into_owned())
+                    .collect::<Vec<_>>();
+                let commit_results =
+                    build_commit_results_from_processing_results(&processing_results);
+                let writable_accounts = batch
+                    .sanitized_transactions()
+                    .iter()
+                    .zip(processing_results.iter())
+                    .map(|(tx, result)| {
+                        collect_writable_account_infos(
+                            tx.as_sanitized_transaction().as_ref(),
+                            result.as_ref().ok(),
+                            account_filter_version,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let transaction_index = starting_transaction_index
+                    .map(|start| {
+                        let mut next_index = start;
+                        commit_results
+                            .iter()
+                            .map(|result| {
+                                result.was_committed().then(|| {
+                                    let index = next_index;
+                                    next_index = next_index.saturating_add(1);
+                                    index
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![None; commit_results.len()]);
+                let tx_with_accounts_batch = TransactionWithAccountsBatch {
+                    bank: Some(
+                        solana_ledger::blockstore_processor::TransactionWithAccountsBank::from_bank(
+                            bank,
+                        ),
+                    ),
+                    slot: bank.slot(),
+                    unix_timestamp: bank.clock().unix_timestamp,
+                    transactions,
+                    commit_results,
+                    writable_accounts,
+                    account_filter_version,
+                    transaction_index,
+                    is_leader: if bundle_id.is_some() {
+                        TransactionLeaderStatus::LeaderBundle
+                    } else {
+                        TransactionLeaderStatus::LeaderBanking
+                    },
+                    bundle_id: bundle_id.map(str::to_owned),
+                    is_last_in_bundle: bundle_id.is_some(),
+                    source_batch_seq: next_tx_with_accounts_source_batch_seq(),
+                    producer_source: if bundle_id.is_some() {
+                        TxWithAccountsProducerSource::LeaderBundleEarly
+                    } else {
+                        TxWithAccountsProducerSource::LeaderBankingEarly
+                    },
+                    producer_recorded_at_ms,
+                    producer_sent_at_ms: timestamp(),
+                    replay_commit_to_cost_gate_us: None,
+                    replay_cost_gate_to_notifier_us: None,
+                    replay_entry_index: None,
+                    unified_scheduler_task_id: None,
+                    unified_scheduler_thread_id: None,
+                };
+                send_transaction_with_accounts_batch(tx_with_accounts_batch);
+                early_tx_with_accounts_sent = true;
+            }
+        }
+
         let (commit_time_us, commit_transaction_statuses) =
             if processed_counts.processed_transactions_count != 0 {
                 self.committer.commit_transactions(
@@ -647,6 +759,11 @@ impl Consumer {
                     balance_collector,
                     &mut execute_and_commit_timings,
                     &processed_counts,
+                    bundle_id,
+                    bundle_id.is_some(),
+                    send_transaction_with_accounts && !early_tx_with_accounts_sent,
+                    account_filter_version,
+                    Some(producer_recorded_at_ms),
                 )
             } else {
                 (
@@ -909,6 +1026,7 @@ mod tests {
             },
             None,
             false,
+            None,
         );
         let details = output
             .execute_and_commit_transactions_output

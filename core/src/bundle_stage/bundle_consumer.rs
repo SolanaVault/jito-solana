@@ -10,6 +10,7 @@ use {
         scheduler_messages::MaxAge,
         transaction_scheduler::bam_utils::recover_dependent_nonce_error,
     },
+    itertools::Itertools,
     smallvec::SmallVec,
     solana_measure::measure_us,
     solana_poh::transaction_recorder::TransactionRecorder,
@@ -133,6 +134,14 @@ impl BundleConsumer {
         {
             sleep(Duration::from_millis(1));
         }
+        // Preserve the Block Engine ID (SHA-256 of comma-separated base58 signatures).
+        let digest =
+            solana_sha256_hasher::hash(txs.iter().map(|tx| tx.signature()).join(",").as_bytes());
+        let bundle_id = digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         // Consumer settles the reservation and reports throttled transactions.
         let mut output = self
             .consumer
@@ -148,6 +157,7 @@ impl BundleConsumer {
                 },
                 None,
                 true,
+                Some(&bundle_id),
             );
         // The reservation is cost-model work too; the consumer times only its recompute.
         output.cost_model_us += reserve_us;
@@ -271,6 +281,56 @@ mod tests {
             commit_transactions_result,
             cost_model_throttled_transactions_count,
         )
+    }
+
+    #[test]
+    fn bundle_status_preserves_block_engine_identity() {
+        use solana_runtime::transaction_execution::{
+            TransactionLeaderStatus, TransactionStatusMessage, TransactionStatusSender,
+        };
+
+        let (genesis, mint, bank, _bank_forks) = test_bank();
+        let transactions = sanitize_transactions(vec![
+            transfer(&mint, &Pubkey::new_unique(), 1, genesis.hash()),
+            transfer(&mint, &Pubkey::new_unique(), 1, genesis.hash()),
+        ]);
+        let signatures = format!(
+            "{},{}",
+            transactions[0].signature(),
+            transactions[1].signature()
+        );
+        let hash = solana_sha256_hasher::hash(signatures.as_bytes());
+        let expected_id: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+
+        let (status_sender, status_receiver) = unbounded();
+        let (vote_sender, _vote_receiver) = unbounded();
+        let (record_sender, mut record_receiver) = record_channels(true);
+        record_receiver.restart(bank.bank_id());
+        let consumer = BundleConsumer::new(
+            Committer::new(
+                Some(TransactionStatusSender {
+                    sender: status_sender,
+                    dependency_tracker: None,
+                }),
+                vote_sender,
+                None,
+            ),
+            TransactionRecorder::new(record_sender),
+            None,
+        );
+        let (committed, _) = process_bundle(&consumer, &bank, &transactions);
+        assert!(committed.unwrap().iter().all(|result| matches!(
+            result,
+            CommitTransactionDetails::Committed { result: Ok(()), .. }
+        )));
+        let TransactionStatusMessage::Batch((batch, _)) = status_receiver.try_recv().unwrap()
+        else {
+            panic!("expected a committed bundle status batch");
+        };
+        assert_eq!(batch.is_leader, TransactionLeaderStatus::LeaderBundle);
+        assert_eq!(batch.bundle_id.as_deref(), Some(expected_id.as_str()));
+        assert!(batch.is_last_in_bundle);
+        assert_eq!(batch.transaction_indexes, [0, 1]);
     }
 
     #[test]

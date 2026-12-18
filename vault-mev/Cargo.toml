@@ -1,0 +1,34 @@
+[package]
+name = "vault-mev"
+version = { workspace = true }
+edition = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+description = "Statically linked vault MEV service for agave-validator"
+
+[dependencies]
+agave-geyser-plugin-interface = { workspace = true }
+ahash = { workspace = true }
+arc-swap = { workspace = true }
+bincode = { workspace = true }
+crossbeam-channel = { workspace = true }
+ipc-channel = "0.20.2"
+json5 = { workspace = true }
+lazy_static = "1.5.0"
+libc = { workspace = true }
+log = { workspace = true }
+prometheus = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+solana-account = { workspace = true }
+solana-clock = { workspace = true }
+solana-core = { workspace = true }
+solana-hash = { workspace = true }
+solana-ledger = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-system-interface = { workspace = true }
+solana-transaction-status = { workspace = true }
+spl-token-2022-interface = { workspace = true }
+spl-token-interface = { workspace = true }
+vault-mev-api = { git = "https://github.com/SolanaVault/vault-mev-api", rev = "cfe5973d6a150d985788adaf9c88ed60469352f1" }

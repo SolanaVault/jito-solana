@@ -168,6 +168,7 @@ pub struct BlockCreationLoopConfig {
 }
 
 struct LeaderContext {
+    recording_window_started_at: Option<Instant>,
     exit: Arc<AtomicBool>,
     my_pubkey: Pubkey,
     /// Finalized leader-window notifications from Votor.
@@ -314,6 +315,7 @@ fn start_loop(config: BlockCreationLoopConfig, reward_certs_requestor: CertsRequ
     info!("{my_pubkey}: PohService has shutdown, BlockCreationLoop is enabled");
 
     let mut ctx = LeaderContext {
+        recording_window_started_at: None,
         exit,
         my_pubkey,
         highest_parent_ready,
@@ -1274,6 +1276,7 @@ fn start_leader_wait_for_parent_replay(
     );
     let my_pubkey = ctx.my_pubkey;
     let timeout = block_timeout(&ctx.bank_forks.read().unwrap().root_bank(), slot);
+    ctx.recording_window_started_at = Some(block_timer);
     let end_slot = last_of_consecutive_leader_slots(slot);
 
     let mut slot_delay_measure = Measure::start("slot_delay");
@@ -1519,6 +1522,13 @@ fn create_and_insert_leader_bank(
     let tpu_bank = ctx.bank_forks_controller.insert_bank(tpu_bank)?;
 
     let bank_id = tpu_bank.bank_id();
+    #[allow(clippy::collapsible_if)]
+    if let Some(started) = ctx.recording_window_started_at {
+        if let Some(deadline) = started.checked_add(block_timeout(&tpu_bank, slot)) {
+            ctx.alpenglow_slot_clock
+                .update_recording_deadline(u64::from(bank_id), deadline);
+        }
+    }
 
     // Tell broadcast to produce the header
     let send_result = ctx
@@ -1867,6 +1877,7 @@ mod tests {
         let (reward_certs_requestor, _receiver) = CertsRequestor::new();
 
         let mut ctx = LeaderContext {
+            recording_window_started_at: None,
             exit,
             my_pubkey: old_identity,
             leader_window_info_receiver,
@@ -1994,6 +2005,7 @@ mod tests {
         let (reward_certs_requestor, reward_request_receiver) = CertsRequestor::new();
         let bank_forks_controller = test_bank_forks_controller(bank_forks.clone());
         let mut ctx = LeaderContext {
+            recording_window_started_at: None,
             exit,
             my_pubkey,
             leader_window_info_receiver,
@@ -2088,6 +2100,7 @@ mod tests {
         let (reward_certs_requestor, _receiver) = CertsRequestor::new();
 
         let mut ctx = LeaderContext {
+            recording_window_started_at: None,
             exit,
             my_pubkey,
             leader_window_info_receiver,
@@ -2203,6 +2216,7 @@ mod tests {
         let (reward_certs_requestor, _receiver) = CertsRequestor::new();
 
         let mut ctx = LeaderContext {
+            recording_window_started_at: None,
             exit,
             my_pubkey,
             leader_window_info_receiver,
@@ -2274,6 +2288,7 @@ mod tests {
         let (reward_certs_requestor, _reward_request_receiver) = CertsRequestor::new();
 
         let mut ctx = LeaderContext {
+            recording_window_started_at: None,
             exit,
             my_pubkey,
             leader_window_info_receiver,
@@ -2401,6 +2416,7 @@ mod tests {
             transaction_history_purge_responder();
 
         let mut ctx = LeaderContext {
+            recording_window_started_at: None,
             exit,
             my_pubkey,
             leader_window_info_receiver,

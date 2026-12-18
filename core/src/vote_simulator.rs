@@ -257,6 +257,7 @@ impl VoteSimulator {
             &mut self.progress,
             None, // snapshot_controller
             None,
+            &None, // slot_status_notifier
             &mut true,
             &mut Vec::new(),
             &drop_bank_sender,

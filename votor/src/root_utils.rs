@@ -12,6 +12,7 @@ use {
     solana_rpc::{
         optimistically_confirmed_bank_tracker::{BankNotification, BankNotificationSenderConfig},
         rpc_subscriptions::RpcSubscriptions,
+        slot_status_notifier::SlotStatusNotifier,
     },
     solana_runtime::{
         bank_forks::BankForks, bank_forks_controller::BankForksController,
@@ -107,6 +108,7 @@ pub fn check_and_handle_new_root<CB>(
     leader_schedule_cache: &Arc<LeaderScheduleCache>,
     bank_forks: &RwLock<BankForks>,
     rpc_subscriptions: Option<&RpcSubscriptions>,
+    slot_status_notifier: &Option<SlotStatusNotifier>,
     my_pubkey: &Pubkey,
     callback: CB,
 ) where
@@ -148,6 +150,7 @@ pub fn check_and_handle_new_root<CB>(
         snapshot_controller,
         highest_super_majority_root,
         drop_bank_sender,
+        slot_status_notifier,
         callback,
     );
     if let Some(transaction_status_sender) = transaction_status_sender {
@@ -189,6 +192,7 @@ pub fn check_and_handle_new_root<CB>(
 /// - Quiesce and synchronously purge banks orphaned by the new root
 /// - Prune the program cache
 /// - Prune bank forks and drop the removed banks
+/// - Notifies about pruned slots via slot_status_notifier (if provided)
 /// - Calls the callback for use in replay stage and tests
 pub fn set_bank_forks_root<CB>(
     my_pubkey: &Pubkey,
@@ -197,18 +201,19 @@ pub fn set_bank_forks_root<CB>(
     snapshot_controller: Option<&SnapshotController>,
     highest_super_majority_root: Option<Slot>,
     drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+    slot_status_notifier: &Option<SlotStatusNotifier>,
     callback: CB,
 ) where
     CB: FnOnce(&BankForks),
 {
-    let banks_to_remove: Vec<_> = {
+    let (rooted_ancestor_slots, banks_to_remove) = {
         let bank_forks = bank_forks.read().unwrap();
         let old_root = bank_forks.root();
         let new_root_ancestors = bank_forks
             .get(new_root)
             .expect("Root bank doesn't exist")
             .proper_ancestors_set();
-        bank_forks
+        let banks_to_remove: Vec<_> = bank_forks
             .get_non_rooted(new_root, highest_super_majority_root)
             .filter_map(|slot| {
                 bank_forks.get_with_scheduler(slot).map(|bank| {
@@ -216,7 +221,8 @@ pub fn set_bank_forks_root<CB>(
                     (bank, is_orphaned)
                 })
             })
-            .collect()
+            .collect();
+        (new_root_ancestors, banks_to_remove)
     };
 
     let mut orphaned_slot_bank_ids = Vec::new();
@@ -250,6 +256,26 @@ pub fn set_bank_forks_root<CB>(
         snapshot_controller,
         highest_super_majority_root,
     );
+
+    // Notify about pruned slots. This catches slots that were missed by the early
+    // notification in ReplayStage (e.g., slots created AFTER a fork switch on the
+    // abandoned fork). Note: Some slots may be notified twice (once early, once here).
+    // Consumers should handle potential duplicates.
+    if let Some(slot_status_notifier) = slot_status_notifier {
+        let mut pruned_slots: Vec<_> = removed_banks
+            .iter()
+            .filter(|bank| !rooted_ancestor_slots.contains(&bank.slot()))
+            .map(|bank| (bank.slot(), Some(bank.parent_slot()), bank.bank_id()))
+            .collect();
+        if !pruned_slots.is_empty() {
+            pruned_slots.sort_unstable_by_key(|(slot, _, id)| (*slot, *id));
+            pruned_slots.dedup_by_key(|(_, _, id)| *id);
+            slot_status_notifier
+                .read()
+                .unwrap()
+                .notify_banks_pruned_confirmed(&pruned_slots);
+        }
+    }
 
     if let Err(channel_name) = nonblocking_send(
         my_pubkey,

@@ -881,6 +881,8 @@ impl ReplayStage {
                 );
             let mut current_leader = None;
             let mut last_reset = Hash::default();
+            let mut last_reset_bank_slot: Option<Slot> = None;
+            let mut tracked_abandoned_slots: HashSet<Slot> = HashSet::new();
             let mut last_reset_bank_descendants = Vec::new();
             let mut partition_info = PartitionInfo::new();
             let mut skipped_slots_info = SkippedSlotsInfo::default();
@@ -1421,6 +1423,7 @@ impl ReplayStage {
                             &lockouts_sender,
                             snapshot_controller.as_deref(),
                             rpc_subscriptions.as_deref(),
+                            &slot_status_notifier,
                             &block_commitment_cache,
                             &bank_notification_sender,
                             transaction_status_sender.as_ref(),
@@ -1514,7 +1517,82 @@ impl ReplayStage {
                                     &mut poh_controller,
                                     &leader_schedule_cache,
                                 );
+                                if let Some(old_slot) = last_reset_bank_slot {
+                                    let new_reset_ancestors = ancestors
+                                        .get(&reset_bank.slot())
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let new_reset_descendants = descendants
+                                        .get(&reset_bank.slot())
+                                        .cloned()
+                                        .unwrap_or_default();
+
+                                    tracked_abandoned_slots.retain(|slot| {
+                                        *slot != reset_bank.slot()
+                                            && !new_reset_ancestors.contains(slot)
+                                            && !new_reset_descendants.contains(slot)
+                                    });
+
+                                    let old_reset_ancestors =
+                                        ancestors.get(&old_slot).cloned().unwrap_or_default();
+
+                                    if !new_reset_ancestors.contains(&old_slot) {
+                                        let mut old_fork_slots: Vec<Slot> = descendants
+                                            .get(&old_slot)
+                                            .map(|descendants| {
+                                                descendants.iter().copied().collect()
+                                            })
+                                            .unwrap_or_default();
+                                        old_fork_slots.push(old_slot);
+
+                                        for ancestor in &old_reset_ancestors {
+                                            if !new_reset_ancestors.contains(ancestor) {
+                                                old_fork_slots.push(*ancestor);
+                                            }
+                                        }
+
+                                        let mut newly_abandoned_slots: Vec<_> =
+                                            old_fork_slots
+                                                .into_iter()
+                                                .filter_map(|slot| {
+                                                    bank_forks.read().unwrap().get(slot).map(
+                                                        |bank| (slot, Some(bank.parent_slot())),
+                                                    )
+                                                })
+                                                .collect();
+
+                                        if !newly_abandoned_slots.is_empty() {
+                                            for (slot, parent) in &newly_abandoned_slots {
+                                                if progress.is_dead(*slot).unwrap_or(false)
+                                                    || blockstore.is_dead(*slot)
+                                                {
+                                                    info!(
+                                                        "pruned predicted (irreversible dead) \
+                                                         slot={slot} parent={parent:?}"
+                                                    );
+                                                }
+                                            }
+                                            for (slot, _) in &newly_abandoned_slots {
+                                                tracked_abandoned_slots.insert(*slot);
+                                            }
+                                            newly_abandoned_slots
+                                                .sort_unstable_by_key(|(slot, _)| *slot);
+                                            if let Some(slot_status_notifier) =
+                                                &slot_status_notifier
+                                            {
+                                                slot_status_notifier
+                                                    .read()
+                                                    .unwrap()
+                                                    .notify_slots_pruned_predicted(
+                                                        &newly_abandoned_slots,
+                                                    );
+                                            }
+                                        }
+                                    }
+                                }
+
                                 last_reset = reset_bank.last_blockhash();
+                                last_reset_bank_slot = Some(reset_bank.slot());
                                 last_reset_bank_descendants = vec![];
                             }
 
@@ -1536,6 +1614,47 @@ impl ReplayStage {
                         }
                     }
                     reset_bank_time.stop();
+
+                    let current_root = bank_forks.read().unwrap().root();
+                    tracked_abandoned_slots.retain(|slot| *slot > current_root);
+
+                    if !tracked_abandoned_slots.is_empty() {
+                        let mut new_abandoned_slots: Vec<(Slot, Option<Slot>)> = Vec::new();
+                        let r_bank_forks = bank_forks.read().unwrap();
+                        for bank in r_bank_forks.banks().values() {
+                            let parent_slot = bank.parent_slot();
+                            let slot = bank.slot();
+                            if tracked_abandoned_slots.contains(&parent_slot)
+                                && !tracked_abandoned_slots.contains(&slot)
+                            {
+                                new_abandoned_slots.push((slot, Some(parent_slot)));
+                            }
+                        }
+                        drop(r_bank_forks);
+
+                        if !new_abandoned_slots.is_empty() {
+                            for (slot, parent) in &new_abandoned_slots {
+                                if progress.is_dead(*slot).unwrap_or(false)
+                                    || blockstore.is_dead(*slot)
+                                {
+                                    info!(
+                                        "pruned predicted (irreversible dead) slot={slot} \
+                                         parent={parent:?}"
+                                    );
+                                }
+                            }
+                            for (slot, _) in &new_abandoned_slots {
+                                tracked_abandoned_slots.insert(*slot);
+                            }
+                            new_abandoned_slots.sort_unstable_by_key(|(slot, _)| *slot);
+                            if let Some(slot_status_notifier) = &slot_status_notifier {
+                                slot_status_notifier
+                                    .read()
+                                    .unwrap()
+                                    .notify_slots_pruned_predicted(&new_abandoned_slots);
+                            }
+                        }
+                    }
 
                     let mut start_leader_time = Measure::start("start_leader_time");
                     let mut dump_then_repair_correct_slots_time =
@@ -1824,6 +1943,7 @@ impl ReplayStage {
             blockstore.clear_unconfirmed_slots(start_slot, end_slot);
         }
 
+        crate::tx_submit_api::notify_alpenglow_handoff(bank_forks, genesis_block.slot);
         migration_status.enable_alpenglow(exit);
 
         assert!(migration_status.is_alpenglow_enabled());
@@ -3205,6 +3325,7 @@ impl ReplayStage {
         lockouts_sender: &Sender<TowerCommitmentAggregationData>,
         snapshot_controller: Option<&SnapshotController>,
         rpc_subscriptions: Option<&RpcSubscriptions>,
+        slot_status_notifier: &Option<SlotStatusNotifier>,
         block_commitment_cache: &Arc<RwLock<BlockCommitmentCache>>,
         bank_notification_sender: &Option<BankNotificationSenderConfig>,
         transaction_status_sender: Option<&TransactionStatusSender>,
@@ -3244,6 +3365,7 @@ impl ReplayStage {
                 leader_schedule_cache,
                 snapshot_controller,
                 rpc_subscriptions,
+                slot_status_notifier,
                 highest_super_majority_root,
                 bank_notification_sender,
                 transaction_status_sender,
@@ -5200,6 +5322,7 @@ impl ReplayStage {
         leader_schedule_cache: &Arc<LeaderScheduleCache>,
         snapshot_controller: Option<&SnapshotController>,
         rpc_subscriptions: Option<&RpcSubscriptions>,
+        slot_status_notifier: &Option<SlotStatusNotifier>,
         highest_super_majority_root: Option<Slot>,
         bank_notification_sender: &Option<BankNotificationSenderConfig>,
         transaction_status_sender: Option<&TransactionStatusSender>,
@@ -5220,6 +5343,7 @@ impl ReplayStage {
             leader_schedule_cache,
             bank_forks,
             rpc_subscriptions,
+            slot_status_notifier,
             my_pubkey,
             move |bank_forks| {
                 Self::set_progress_and_tower_bft_root(
@@ -5298,6 +5422,7 @@ impl ReplayStage {
         progress: &mut ProgressMap,
         snapshot_controller: Option<&SnapshotController>,
         highest_super_majority_root: Option<Slot>,
+        slot_status_notifier: &Option<SlotStatusNotifier>,
         has_new_vote_been_rooted: &mut bool,
         tracked_vote_transactions: &mut Vec<TrackedVoteTransaction>,
         drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
@@ -5310,6 +5435,7 @@ impl ReplayStage {
             snapshot_controller,
             highest_super_majority_root,
             drop_bank_sender,
+            slot_status_notifier,
             move |bank_forks| {
                 Self::set_progress_and_tower_bft_root(
                     new_root,
@@ -5374,6 +5500,7 @@ impl ReplayStage {
             &context.leader_schedule_cache,
             &context.bank_forks,
             context.rpc_subscriptions.as_deref(),
+            &None,
             my_pubkey,
             |bank_forks| progress.handle_new_root(bank_forks),
         );

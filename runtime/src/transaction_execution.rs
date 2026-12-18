@@ -9,6 +9,7 @@ use {
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
     log::{trace, warn},
+    solana_account::AccountSharedData,
     solana_clock::Slot,
     solana_cost_model::{
         cost_model::CostModel,
@@ -16,12 +17,14 @@ use {
         transaction_cost::{TrackedCost, TransactionCost},
     },
     solana_measure::measure::Measure,
+    solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::{TransactionWithMeta, writable_accounts},
     solana_signature::Signature,
     solana_svm::{
         transaction_commit_result::{
             TransactionCommitResult, TransactionCommitResultExtensions as _,
         },
+        transaction_processing_result::TransactionProcessingResult,
         transaction_processor::ExecutionRecordingConfig,
     },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
@@ -34,7 +37,7 @@ use {
 
 type WorkSequence = u64;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TransactionStatusBatch {
     pub slot: Slot,
     pub bank_id: BankId,
@@ -44,6 +47,24 @@ pub struct TransactionStatusBatch {
     pub token_balances: TransactionTokenBalancesSet,
     pub costs: Vec<Option<u64>>,
     pub transaction_indexes: Vec<usize>,
+    pub writable_accounts: Vec<Vec<TransactionAccountInfo>>,
+    pub is_leader: TransactionLeaderStatus,
+    pub bundle_id: Option<String>,
+    pub is_last_in_bundle: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransactionAccountInfo {
+    pub pubkey: Pubkey,
+    pub account: AccountSharedData,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionLeaderStatus {
+    NotLeader,
+    LeaderUnifiedScheduler,
+    LeaderBanking,
+    LeaderBundle,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -113,6 +134,44 @@ pub fn execute_batch<'a>(
     log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<Vec<TransactionCost>> {
+    execute_batch_with_capture(
+        batch,
+        bank,
+        transaction_status_sender,
+        replay_vote_sender,
+        replay_vote_send_type,
+        timings,
+        log_messages_bytes_limit,
+        prioritization_fee_cache,
+        |_| (),
+    )
+    .map(|output| output.transaction_costs)
+}
+
+/// Output of [`execute_batch_with_capture`].
+#[derive(Debug)]
+pub struct CapturedExecution<C> {
+    /// Value produced by the pre-commit capture callback.
+    pub captured: C,
+    /// When the batch finished committing.
+    pub commit_completed_at: Instant,
+    /// Actual costs for the unified scheduler to check on its scheduler thread.
+    pub transaction_costs: Vec<TransactionCost>,
+}
+
+/// Capture account state before commit and return it with the costs after successful execution.
+/// Replay publishes the capture only after the scheduler accepts those costs.
+pub fn execute_batch_with_capture<'a, C>(
+    batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
+    bank: &'a Arc<Bank>,
+    transaction_status_sender: Option<&'a TransactionStatusSender>,
+    replay_vote_sender: Option<&'a ReplayVoteSender>,
+    replay_vote_send_type: ReplayVoteSendType,
+    timings: &'a mut ExecuteTimings,
+    log_messages_bytes_limit: Option<usize>,
+    prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
+    capture: impl FnOnce(&[TransactionProcessingResult]) -> C,
+) -> TransactionResult<CapturedExecution<C>> {
     let TransactionBatchWithIndexes {
         batch,
         transaction_indexes,
@@ -120,9 +179,12 @@ pub fn execute_batch<'a>(
 
     let transaction_indexes = Cow::from(transaction_indexes);
 
+    let mut captured = None;
     let pre_commit_callback = |processing_results: &_| -> TransactionResult<()> {
         // We're entering into one of the block-verification methods.
-        get_first_error(batch, processing_results)
+        get_first_error(batch, processing_results)?;
+        captured = Some(capture(processing_results));
+        Ok(())
     };
 
     let (commit_results, balance_collector) = batch
@@ -134,6 +196,7 @@ pub fn execute_batch<'a>(
             log_messages_bytes_limit,
             pre_commit_callback,
         )?;
+    let commit_completed_at = Instant::now();
 
     let mut check_block_costs_elapsed = Measure::start("check_block_costs");
 
@@ -191,7 +254,11 @@ pub fn execute_batch<'a>(
         );
     }
 
-    Ok(tx_costs)
+    Ok(CapturedExecution {
+        captured: captured.expect("pre-commit capture must run before a successful commit"),
+        commit_completed_at,
+        transaction_costs: tx_costs,
+    })
 }
 
 pub fn check_block_cost_limits(
@@ -282,24 +349,33 @@ impl TransactionStatusSender {
         costs: Vec<Option<u64>>,
         transaction_indexes: Vec<usize>,
     ) {
+        let writable_accounts = vec![Vec::new(); transactions.len()];
+        self.send_transaction_status_batch_with_batch(TransactionStatusBatch {
+            slot,
+            bank_id,
+            transactions,
+            commit_results,
+            balances,
+            token_balances,
+            costs,
+            transaction_indexes,
+            writable_accounts,
+            is_leader: TransactionLeaderStatus::NotLeader,
+            bundle_id: None,
+            is_last_in_bundle: false,
+        });
+    }
+
+    pub fn send_transaction_status_batch_with_batch(&self, batch: TransactionStatusBatch) {
+        let slot = batch.slot;
         let work_sequence = self
             .dependency_tracker
             .as_ref()
             .map(|dependency_tracker| dependency_tracker.declare_work());
-
-        if let Err(e) = self.sender.send(TransactionStatusMessage::Batch((
-            TransactionStatusBatch {
-                slot,
-                bank_id,
-                transactions,
-                commit_results,
-                balances,
-                token_balances,
-                costs,
-                transaction_indexes,
-            },
-            work_sequence,
-        ))) {
+        if let Err(e) = self
+            .sender
+            .send(TransactionStatusMessage::Batch((batch, work_sequence)))
+        {
             trace!("Slot {slot} transaction_status send batch failed: {e:?}");
         }
     }
@@ -368,7 +444,7 @@ mod tests {
             transaction_batch::OwnedOrBorrowed,
         },
         crossbeam_channel::bounded,
-        solana_account::AccountSharedData,
+        solana_account::{AccountSharedData, ReadableAccount},
         solana_compute_budget::compute_budget_limits::MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES,
         solana_cost_model::{
             block_cost_limits::{INSTRUCTION_DATA_BYTES_COST, SIGNATURE_COST, WRITE_LOCK_UNITS},
@@ -379,6 +455,7 @@ mod tests {
         solana_pubkey::Pubkey,
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_signer::Signer as _,
+        solana_svm::transaction_processing_result::ProcessedTransaction,
         solana_system_transaction as system_transaction,
         solana_transaction_error::TransactionError,
         std::{assert_matches, slice},
@@ -575,6 +652,115 @@ mod tests {
             assert_eq!(bank.transaction_count(), 0);
             assert_matches!(receiver.try_recv(), Err(_));
         }
+    }
+
+    #[test]
+    fn test_execute_batch_capture_is_independent_of_status_and_returns_costs_for_scheduler() {
+        for status_enabled in [false, true] {
+            let GenesisConfigInfo {
+                genesis_config,
+                mint_keypair,
+                ..
+            } = create_genesis_config(500);
+            let bank = Arc::new(Bank::new_for_tests(&genesis_config));
+            let destination = Pubkey::new_unique();
+            let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+                &mint_keypair,
+                &destination,
+                1,
+                bank.last_blockhash(),
+            ));
+            let mut batch = TransactionBatch::new(
+                vec![Ok(())],
+                &bank,
+                OwnedOrBorrowed::Borrowed(slice::from_ref(&tx)),
+            );
+            batch.set_needs_unlock(false);
+            let batch = TransactionBatchWithIndexes {
+                batch,
+                transaction_indexes: vec![73],
+            };
+            let (sender, receiver) = bounded(8);
+            let status_sender = status_enabled.then_some(TransactionStatusSender {
+                sender,
+                dependency_tracker: None,
+            });
+            let mut timings = ExecuteTimings::default();
+            let result = execute_batch_with_capture(
+                &batch,
+                &bank,
+                status_sender.as_ref(),
+                None,
+                ReplayVoteSendType::VerifiedExecuted,
+                &mut timings,
+                None,
+                None,
+                |processing_results| {
+                    processing_results.iter().find_map(|result| {
+                        let ProcessedTransaction::Executed(executed) = result.as_ref().ok()? else {
+                            return None;
+                        };
+                        executed
+                            .loaded_transaction
+                            .accounts
+                            .iter()
+                            .find(|(pubkey, _)| *pubkey == destination)
+                            .map(|(_, account)| account.lamports())
+                    })
+                },
+            );
+            let CapturedExecution {
+                captured,
+                transaction_costs,
+                ..
+            } = result.unwrap();
+            assert_eq!(captured, Some(1));
+            assert_eq!(transaction_costs.len(), 1);
+            assert_eq!(receiver.try_recv().is_ok(), status_enabled);
+        }
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(500);
+        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        bank.write_cost_tracker()
+            .unwrap()
+            .set_limits(CostTrackerLimits::new(0, 0, 0));
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            1,
+            bank.last_blockhash(),
+        ));
+        let mut batch = TransactionBatch::new(
+            vec![Ok(())],
+            &bank,
+            OwnedOrBorrowed::Borrowed(slice::from_ref(&tx)),
+        );
+        batch.set_needs_unlock(false);
+        let batch = TransactionBatchWithIndexes {
+            batch,
+            transaction_indexes: vec![73],
+        };
+        let mut timings = ExecuteTimings::default();
+        let result = execute_batch_with_capture(
+            &batch,
+            &bank,
+            None,
+            None,
+            ReplayVoteSendType::VerifiedExecuted,
+            &mut timings,
+            None,
+            None,
+            |_| (),
+        );
+        let cost = result.unwrap().transaction_costs[0].tracked_cost();
+        assert_eq!(
+            check_block_cost_limits(&mut bank.write_cost_tracker().unwrap(), &tx, cost),
+            Err(TransactionError::WouldExceedMaxBlockCostLimit)
+        );
     }
 
     #[test]

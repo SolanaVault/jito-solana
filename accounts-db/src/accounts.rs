@@ -1,6 +1,9 @@
 use {
     crate::{
-        account_locks::{AccountLocks, TransactionAccountLockLimits, validate_account_locks},
+        account_locks::{
+            ACCOUNT_LOCK_RELEASES, AccountLocks, TransactionAccountLockLimits,
+            validate_account_locks,
+        },
         account_storage::stored_account_info::StoredAccountInfo,
         accounts_db::{
             AccountsAddRootTiming, AccountsDb, LoadedAccount, PopulateReadCache,
@@ -24,9 +27,9 @@ use {
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_slot_hashes::SlotHashes,
     solana_svm_transaction::message_address_table_lookup::SVMMessageAddressTableLookup,
-    solana_transaction::sanitized::SanitizedTransaction,
+    solana_transaction::sanitized::{SanitizedTransaction, TransactionAccountLocks},
     solana_transaction_context::transaction_accounts::KeyedAccountSharedData,
-    solana_transaction_error::TransactionResult as Result,
+    solana_transaction_error::{TransactionError, TransactionResult as Result},
     std::{
         cmp::Reverse,
         collections::{BinaryHeap, HashMap, HashSet},
@@ -76,6 +79,14 @@ pub struct Accounts {
     pub(crate) account_locks: Mutex<AccountLocks>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AccountLockConflict {
+    pub pubkey: Pubkey,
+    pub writable: bool,
+    pub locked_read: bool,
+    pub locked_write: bool,
+}
+
 pub enum AccountAddressFilter {
     Exclude, // exclude all addresses matching the filter
     Include, // only include addresses matching the filter
@@ -87,6 +98,47 @@ impl Accounts {
             accounts_db,
             account_locks: Mutex::new(AccountLocks::default()),
         }
+    }
+
+    pub fn get_account_lock_conflicts(
+        &self,
+        tx_account_locks: &TransactionAccountLocks,
+    ) -> Vec<AccountLockConflict> {
+        let locks = match self.account_locks.lock() {
+            Ok(locks) => locks,
+            Err(poisoned) => {
+                error!("account_locks mutex poisoned while checking conflicts");
+                poisoned.into_inner()
+            }
+        };
+        let mut conflicts = Vec::new();
+
+        for pubkey in tx_account_locks.writable.iter() {
+            let locked_read = locks.is_locked_readonly(pubkey);
+            let locked_write = locks.is_locked_write(pubkey);
+            if locked_read || locked_write {
+                conflicts.push(AccountLockConflict {
+                    pubkey: **pubkey,
+                    writable: true,
+                    locked_read,
+                    locked_write,
+                });
+            }
+        }
+
+        for pubkey in tx_account_locks.readonly.iter() {
+            let locked_write = locks.is_locked_write(pubkey);
+            if locked_write {
+                conflicts.push(AccountLockConflict {
+                    pubkey: **pubkey,
+                    writable: false,
+                    locked_read: false,
+                    locked_write,
+                });
+            }
+        }
+
+        conflicts
     }
 
     /// Return loaded addresses and the deactivation slot.
@@ -492,12 +544,68 @@ impl Accounts {
 
         let mut account_locks = self.account_locks.lock().unwrap();
         debug!("bank unlock accounts");
+        let mut freed = 0;
         for (tx, res) in txs_and_results {
             if res.is_ok() {
                 let tx_account_locks = TransactionAccountLocksIterator::new(tx);
-                account_locks.unlock_accounts(tx_account_locks.accounts_with_is_writable());
+                freed +=
+                    account_locks.unlock_accounts(tx_account_locks.accounts_with_is_writable());
             }
         }
+        // After the mutex is released: a waiter that sees the new generation finds the accounts
+        // free when it takes the mutex (see `AccountLockReleases`).
+        drop(account_locks);
+        ACCOUNT_LOCK_RELEASES.note_freed(freed);
+    }
+
+    /// Whether this bank's account locks keep a transaction from locking each account with the
+    /// given access (`true`: held), in order, under one acquisition of the locks' mutex. `None`
+    /// when the mutex is busy: `try_lock` keeps the polling waiter
+    /// ([`crate::account_locks::AccountLockReleases`]) from queuing behind banking threads, while
+    /// threads calling `lock()` after `try_lock` succeeds still wait until this probe finishes,
+    /// so callers must deduplicate and bound `accesses`. Empty `accesses` returns `Some(vec![])`
+    /// without touching the mutex, and the output `Vec` is allocated before acquiring the lock.
+    pub fn try_account_locks_held<'a>(
+        &self,
+        accesses: impl ExactSizeIterator<Item = (&'a Pubkey, bool)>,
+    ) -> Option<Vec<bool>> {
+        let len = accesses.len();
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = vec![false; len];
+        self.try_account_locks_held_into(accesses, &mut out)
+            .then_some(out)
+    }
+
+    /// Zero-allocation form of [`Self::try_account_locks_held`] writing into `out`.
+    pub fn try_account_locks_held_into<'a>(
+        &self,
+        accesses: impl Iterator<Item = (&'a Pubkey, bool)>,
+        out: &mut [bool],
+    ) -> bool {
+        if out.is_empty() {
+            return true;
+        }
+        let Ok(locks) = self.account_locks.try_lock() else {
+            return false;
+        };
+        locks.blocks_into(accesses, out);
+        true
+    }
+
+    /// Zero-allocation short-circuiting check for whether any `(account, writable)` access is
+    /// currently held by this bank's account locks. Returns `None` when the mutex is busy.
+    pub fn try_any_account_lock_held<'a>(
+        &self,
+        accesses: impl Iterator<Item = (&'a Pubkey, bool)>,
+    ) -> Option<bool> {
+        let mut accesses = accesses.peekable();
+        if accesses.peek().is_none() {
+            return Some(false);
+        }
+        let locks = self.account_locks.try_lock().ok()?;
+        Some(locks.blocks_any(accesses))
     }
 
     /// Store `accounts` into the DB
@@ -538,6 +646,57 @@ impl Accounts {
     pub fn add_root(&self, bank_id: BankId) -> AccountsAddRootTiming {
         self.accounts_db.add_root(bank_id)
     }
+
+    pub fn lock_accounts_sequential_with_results<Tx: TransactionWithMeta>(
+        &self,
+        txs: &[Tx],
+        tx_account_lock_limits: TransactionAccountLockLimits,
+    ) -> Vec<Result<()>> {
+        let tx_account_locks_results: Vec<_> = txs
+            .iter()
+            .map(|tx| {
+                validate_account_locks(
+                    tx.account_keys(),
+                    tx_account_lock_limits.for_version(tx.version())?,
+                )
+                .map(|_| TransactionAccountLocksIterator::new(tx))
+            })
+            .collect();
+        self.lock_accounts_sequential_inner(tx_account_locks_results)
+    }
+
+    #[must_use]
+    fn lock_accounts_sequential_inner<Tx: TransactionWithMeta>(
+        &self,
+        tx_account_locks_results: Vec<Result<TransactionAccountLocksIterator<Tx>>>,
+    ) -> Vec<Result<()>> {
+        let mut l_account_locks = self.account_locks.lock().unwrap();
+        Self::lock_accounts_sequential(&mut l_account_locks, tx_account_locks_results)
+    }
+
+    pub fn lock_accounts_sequential<Tx: TransactionWithMeta>(
+        account_locks: &mut AccountLocks,
+        tx_account_locks_results: Vec<Result<TransactionAccountLocksIterator<Tx>>>,
+    ) -> Vec<Result<()>> {
+        let mut account_in_use_set = false;
+        tx_account_locks_results
+            .into_iter()
+            .map(|tx_account_locks_result| match tx_account_locks_result {
+                Ok(tx_account_locks) => match account_in_use_set {
+                    true => Err(TransactionError::AccountInUse),
+                    false => {
+                        let locked = account_locks
+                            .try_lock_accounts(tx_account_locks.accounts_with_is_writable());
+                        if matches!(locked, Err(TransactionError::AccountInUse)) {
+                            account_in_use_set = true;
+                        }
+                        locked
+                    }
+                },
+                Err(err) => Err(err),
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -573,6 +732,96 @@ mod tests {
         v0: DEFAULT_TX_ACCOUNT_LOCKS,
         v1: DEFAULT_TX_ACCOUNT_LOCKS,
     };
+
+    /// A waiter registered before it found an account held sees the generation move when the
+    /// holder's unlock frees it, and finds it free then. The release generation is process-wide
+    /// and other tests in this binary may move it too, so only "it moved" is asserted.
+    #[test]
+    fn a_waiter_registered_before_its_check_sees_the_release_that_frees_its_account() {
+        let accounts_db = AccountsDb::default_for_tests();
+        let accounts = Accounts::new(Arc::new(accounts_db));
+        let keypair = Keypair::new();
+        let writable = Pubkey::new_unique();
+        let readonly = Pubkey::new_unique();
+        let message = Message::new(
+            &[Instruction {
+                program_id: native_loader::id(),
+                accounts: vec![
+                    AccountMeta::new(writable, false),
+                    AccountMeta::new_readonly(readonly, false),
+                ],
+                data: vec![],
+            }],
+            Some(&keypair.pubkey()),
+        );
+        let holder = new_sanitized_tx(&[&keypair], message, Hash::default());
+        let results = accounts.lock_accounts(
+            iter::once(&holder),
+            iter::once(Ok(())),
+            TEST_ACCOUNT_LOCK_LIMITS,
+        );
+        assert_eq!(results, vec![Ok(())]);
+
+        let waiter = ACCOUNT_LOCK_RELEASES.register_waiter();
+        let before = ACCOUNT_LOCK_RELEASES.generation();
+        // Writing either account is blocked, reading the read-locked one is not.
+        assert_eq!(
+            accounts.try_account_locks_held(
+                [(&writable, true), (&readonly, true), (&readonly, false)].into_iter()
+            ),
+            Some(vec![true, true, false])
+        );
+        assert_eq!(
+            accounts.try_any_account_lock_held([(&readonly, false)].into_iter()),
+            Some(false)
+        );
+        assert_eq!(
+            accounts.try_any_account_lock_held([(&readonly, false), (&writable, true)].into_iter()),
+            Some(true)
+        );
+
+        accounts.unlock_accounts(iter::once(&holder).zip(&results));
+        assert!(ACCOUNT_LOCK_RELEASES.generation() > before);
+        assert_eq!(
+            accounts.try_account_locks_held([(&writable, true), (&readonly, true)].into_iter()),
+            Some(vec![false, false])
+        );
+        assert_eq!(
+            accounts.try_any_account_lock_held([(&writable, true), (&readonly, true)].into_iter()),
+            Some(false)
+        );
+        drop(waiter);
+    }
+
+    #[test]
+    fn a_busy_lock_mutex_answers_none_instead_of_waiting() {
+        let accounts = Accounts::new(Arc::new(AccountsDb::default_for_tests()));
+        let key = Pubkey::new_unique();
+        let guard = accounts.account_locks.lock().unwrap();
+        assert_eq!(
+            accounts.try_account_locks_held(iter::once((&key, true))),
+            None
+        );
+        assert_eq!(
+            accounts.try_any_account_lock_held(iter::once((&key, true))),
+            None
+        );
+        assert_eq!(
+            accounts.try_account_locks_held(iter::empty()),
+            Some(Vec::new()),
+            "empty probes short-circuit without touching the mutex"
+        );
+        assert_eq!(
+            accounts.try_any_account_lock_held(iter::empty()),
+            Some(false),
+            "empty probes short-circuit without touching the mutex"
+        );
+        drop(guard);
+        assert_eq!(
+            accounts.try_account_locks_held(iter::once((&key, true))),
+            Some(vec![false])
+        );
+    }
 
     fn new_sanitized_tx<T: Signers>(
         from_keypairs: &T,
@@ -770,10 +1019,11 @@ mod tests {
         assert_eq!(results[0], Err(TransactionError::AccountLoadedTwice));
     }
 
-    #[test_case::test_case(None; "implicit_read_only")]
-    #[test_case::test_case(Some(false); "overlap_with_explicit_read")]
-    #[test_case::test_case(Some(true); "overlap_with_explicit_write")]
-    fn test_lock_accounts_implicit_programdata(explicit_writable_programdata: Option<bool>) {
+    #[test_case::test_matrix([None, Some(false), Some(true)], [false, true])]
+    fn test_lock_accounts_implicit_programdata(
+        explicit_writable_programdata: Option<bool>,
+        sequential: bool,
+    ) {
         let accounts = Accounts::new(Arc::new(AccountsDb::default_for_tests()));
         let program = Pubkey::new_unique();
         let programdata = solana_loader_v3_interface::get_program_data_address(&program);
@@ -792,14 +1042,16 @@ mod tests {
         let reader = sanitized_tx_from_metas(vec![AccountMeta::new_readonly(programdata, false)]);
         let writer = sanitized_tx_from_metas(vec![AccountMeta::new(programdata, false)]);
         // Only explicit accounts count toward the limit, despite the additional implicit locks.
-        let first_result = accounts.lock_accounts(
-            iter::once(&transaction),
-            iter::once(Ok(())),
-            TransactionAccountLockLimits {
-                legacy: transaction.account_keys().len(),
-                ..TEST_ACCOUNT_LOCK_LIMITS
-            },
-        );
+        let limits = TransactionAccountLockLimits {
+            legacy: transaction.account_keys().len(),
+            ..TEST_ACCOUNT_LOCK_LIMITS
+        };
+        let first_result = if sequential {
+            accounts
+                .lock_accounts_sequential_with_results(std::slice::from_ref(&transaction), limits)
+        } else {
+            accounts.lock_accounts(iter::once(&transaction), iter::once(Ok(())), limits)
+        };
         assert_eq!(first_result, vec![Ok(())]);
         let reader_result = accounts.lock_accounts(
             iter::once(&reader),

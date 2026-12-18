@@ -102,7 +102,7 @@ impl EntryNotifier for EntryNotifierImpl {
         starting_transaction_index: usize,
     ) {
         let plugin_manager = self.plugin_manager.load();
-        if plugin_manager.plugins().next().is_none() {
+        if !plugin_manager.entry_notifications_enabled() {
             return;
         }
 
@@ -177,7 +177,7 @@ impl EntryNotifier for EntryNotifierImpl {
             parent_block_id: &update_parent.parent_block_id.to_hash(),
         };
         for plugin in plugin_manager.plugins() {
-            if plugin.entry_notifications_enabled()
+            if plugin.entry_update_parent_notifications_enabled()
                 && let Err(err) = plugin.notify_entry_update_parent(
                     ReplicaEntryUpdateParentInfoVersions::V0_0_1(&update_parent_info),
                 )
@@ -325,6 +325,9 @@ mod tests {
         let block_footer_plugin_entry_updates = Arc::new(Mutex::new(Vec::new()));
         let block_footer_plugin_update_parents = Arc::new(Mutex::new(Vec::new()));
         let block_footer_plugin_block_footer_updates = Arc::new(Mutex::new(Vec::new()));
+        let parent_only_entries = Arc::new(Mutex::new(Vec::new()));
+        let parent_only_parents = Arc::new(Mutex::new(Vec::new()));
+        let parent_only_footers = Arc::new(Mutex::new(Vec::new()));
         let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginHost::from_plugins(
             vec![
                 loaded_test_plugin(TestEntryPlugin {
@@ -341,6 +344,13 @@ mod tests {
                     update_parents: block_footer_plugin_update_parents.clone(),
                     block_footer_updates: block_footer_plugin_block_footer_updates.clone(),
                 }),
+                Arc::new(LoadedGeyserPlugin::new_builtin(Box::new(TestEntryPlugin {
+                    entry_notifications_enabled: false,
+                    block_footer_notifications_enabled: false,
+                    entry_updates: parent_only_entries.clone(),
+                    update_parents: parent_only_parents.clone(),
+                    block_footer_updates: parent_only_footers.clone(),
+                }))),
             ],
         ))));
         let notifier = EntryNotifierImpl::new(plugin_manager);
@@ -406,6 +416,12 @@ mod tests {
             parent_block_id,
         });
         notifier.notify_block_footer(42, BankId::new(9), &block_footer);
+        assert!(parent_only_entries.lock().unwrap().is_empty());
+        assert!(parent_only_footers.lock().unwrap().is_empty());
+        assert_eq!(
+            *parent_only_parents.lock().unwrap(),
+            vec![(42, 9, 40, parent_block_id.to_hash())]
+        );
 
         assert_eq!(
             *entry_plugin_entry_updates.lock().unwrap(),

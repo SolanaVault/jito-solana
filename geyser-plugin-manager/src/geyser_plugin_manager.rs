@@ -35,9 +35,55 @@ use {
     tokio::sync::oneshot::Sender as OneShotSender,
 };
 
+/// Constructs a process-linked Geyser plugin owned by the plugin manager.
+///
+/// The factory, rather than an already shared plugin, is passed into the
+/// service so that no caller-held `Arc<LoadedGeyserPlugin>` can prevent the
+/// plugin manager from shutting down.
+///
+/// Lifecycle contract: built-ins diverge from dynamically loaded plugins.
+/// `on_load` is never invoked — the factory must return a plugin that is
+/// ready to receive notifications immediately — and `on_unload` runs only on
+/// managed teardown. A plugin discarded by a failed load (duplicate name,
+/// logger setup, or a sibling dynamic plugin aborting service construction)
+/// is released via `Drop` without `on_unload`, so resources acquired in the
+/// factory must be reclaimed by `Drop` or owned outside the plugin.
+pub type BuiltinGeyserPluginFactory = Arc<dyn Fn() -> Box<dyn GeyserPlugin> + Send + Sync>;
+
 /// Admin RPC request handler
 pub(crate) fn list_plugins(manager: &GeyserPluginHost) -> JsonRpcResult<Vec<String>> {
     Ok(manager.plugins().map(|p| p.name().to_owned()).collect())
+}
+
+/// Add a statically linked plugin created specifically for this manager.
+///
+/// See [`BuiltinGeyserPluginFactory`] for the lifecycle contract: no
+/// `on_load` is issued here, and error paths drop the constructed plugin
+/// without `on_unload`.
+pub(crate) fn load_builtin_plugin(
+    plugin_manager: &ArcSwap<GeyserPluginHost>,
+    factory: &BuiltinGeyserPluginFactory,
+) -> JsonRpcResult<String> {
+    let new_plugin = LoadedGeyserPlugin::new_builtin(factory());
+    let name = new_plugin.name().to_owned();
+    let mut new_plugin_manager = (*plugin_manager.load_full()).clone();
+
+    if new_plugin_manager
+        .plugins()
+        .any(|plugin| plugin.name() == name)
+    {
+        return Err(jsonrpc_core::Error {
+            code: ErrorCode::InvalidRequest,
+            message: format!("There already exists a plugin named {name} loaded"),
+            data: None,
+        });
+    }
+
+    setup_logger_for_plugin(&*new_plugin)?;
+    new_plugin_manager.push_plugin(new_plugin);
+    plugin_manager.store(Arc::new(new_plugin_manager));
+    log::info!("GeyserPluginManager: built-in plugin {name} loaded successfully");
+    Ok(name)
 }
 
 /// Loads a plugin selected by the validator operator through the admin RPC.
@@ -45,6 +91,10 @@ pub(crate) fn load_plugin(
     plugin_manager: &ArcSwap<GeyserPluginHost>,
     geyser_plugin_config_file: impl AsRef<Path>,
 ) -> JsonRpcResult<String> {
+    log::info!(
+        "Loading Geyser plugin from {}",
+        geyser_plugin_config_file.as_ref().display()
+    );
     let mut new_plugin_manager = (*plugin_manager.load_full()).clone();
 
     // SAFETY: The validator operator is responsible for configuring a trusted, compatible
@@ -75,6 +125,10 @@ pub(crate) fn load_plugin(
 
     setup_logger_for_plugin(&*new_plugin)?;
 
+    log::info!(
+        "Calling on_load for Geyser plugin {} with config {new_config_file}",
+        new_plugin.name()
+    );
     // Call on_load and push plugin
     new_plugin
         .on_load(new_config_file, false)
@@ -90,6 +144,7 @@ pub(crate) fn load_plugin(
     new_plugin_manager.push_plugin(new_plugin);
     plugin_manager.store(Arc::new(new_plugin_manager));
 
+    log::info!("Loaded Geyser plugin {name}");
     Ok(name)
 }
 
@@ -100,9 +155,10 @@ pub(crate) fn unload_plugin(
     let mut new_plugin_manager: GeyserPluginHost = (*plugin_manager.load_full()).clone();
 
     // Check if any plugin names match this one
-    let Some(idx) = new_plugin_manager
+    let Some((idx, plugin)) = new_plugin_manager
         .plugins()
-        .position(|plugin| plugin.name().eq(name))
+        .enumerate()
+        .find(|(_, plugin)| plugin.name() == name)
     else {
         // If we don't find one return an error
         return Err(jsonrpc_core::error::Error {
@@ -113,6 +169,13 @@ pub(crate) fn unload_plugin(
     };
 
     // Unload and drop plugin and lib
+    if plugin.is_builtin() {
+        return Err(jsonrpc_core::Error {
+            code: ErrorCode::InvalidRequest,
+            message: format!("The built-in plugin {name} cannot be unloaded"),
+            data: None,
+        });
+    }
     let plugin_ref = new_plugin_manager.remove_plugin(idx);
     plugin_manager.store(Arc::new(new_plugin_manager));
     GeyserPluginHost::unload_plugin_blocking(plugin_ref, idx);
@@ -131,9 +194,10 @@ pub(crate) fn reload_plugin(
 ) -> JsonRpcResult<()> {
     let mut new_plugin_manager: GeyserPluginHost = (*plugin_manager.load_full()).clone();
     // Check if any plugin names match this one
-    let Some(idx) = new_plugin_manager
+    let Some((idx, plugin)) = new_plugin_manager
         .plugins()
-        .position(|plugin| plugin.name().eq(name))
+        .enumerate()
+        .find(|(_, plugin)| plugin.name() == name)
     else {
         // If we don't find one return an error
         return Err(jsonrpc_core::error::Error {
@@ -145,6 +209,13 @@ pub(crate) fn reload_plugin(
 
     // Unload and drop current plugin first in case plugin requires exclusive access to resource,
     // such as a particular port or database.
+    if plugin.is_builtin() {
+        return Err(jsonrpc_core::Error {
+            code: ErrorCode::InvalidRequest,
+            message: format!("The built-in plugin {name} cannot be reloaded"),
+            data: None,
+        });
+    }
     let plugin_ref = new_plugin_manager.remove_plugin(idx);
     // store a cloned instance of the plugin manager without the plugin while we are reloading the plugin
     // this ensures that the plugin is not called/updated after we unload it
@@ -206,16 +277,32 @@ pub(crate) fn reload_plugin(
 
 // Initialize logging for the plugin
 fn setup_logger_for_plugin(new_plugin: &dyn GeyserPlugin) -> Result<(), jsonrpc_core::Error> {
+    log::info!(
+        "GeyserPluginManager: calling setup_logger for plugin {} at level {:?}",
+        new_plugin.name(),
+        log::max_level()
+    );
     new_plugin
         .setup_logger(log::logger(), log::max_level())
-        .map_err(|setup_logger_err| jsonrpc_core::Error {
-            code: ErrorCode::InvalidRequest,
-            message: format!(
-                "setup_logger method of plugin {} failed: {setup_logger_err}",
+        .map_err(|setup_logger_err| {
+            log::error!(
+                "GeyserPluginManager: setup_logger failed for plugin {}: {setup_logger_err}",
                 new_plugin.name()
-            ),
-            data: None,
-        })
+            );
+            jsonrpc_core::Error {
+                code: ErrorCode::InvalidRequest,
+                message: format!(
+                    "setup_logger method of plugin {} failed: {setup_logger_err}",
+                    new_plugin.name()
+                ),
+                data: None,
+            }
+        })?;
+    log::info!(
+        "GeyserPluginManager: setup_logger succeeded for plugin {}",
+        new_plugin.name()
+    );
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -282,8 +369,9 @@ mod tests {
         crate::{
             deshred_transaction_notifier::DeshredTransactionNotifierImpl,
             geyser_plugin_manager::{
-                FAILING_TESTPLUGIN_CONFIG, TESTPLUGIN_CONFIG, TESTPLUGIN2_CONFIG, list_plugins,
-                load_plugin, reload_plugin, unload_plugin,
+                BuiltinGeyserPluginFactory, FAILING_TESTPLUGIN_CONFIG, TESTPLUGIN_CONFIG,
+                TESTPLUGIN2_CONFIG, list_plugins, load_builtin_plugin, load_plugin, reload_plugin,
+                unload_plugin,
             },
             geyser_plugin_service::ARC_TRY_UNWRAP_ATTEMPT_SLEEP_DURATION,
         },
@@ -654,6 +742,87 @@ mod tests {
             .map(|p| p.name().to_string())
             .collect();
         assert_eq!(names, vec![ANOTHER_DUMMY_NAME.to_string()]);
+    }
+
+    #[test]
+    fn test_builtin_plugin_origin_and_admin_lifecycle_guards() {
+        let plugin_manager = Arc::new(ArcSwap::new(Arc::new(GeyserPluginHost::default())));
+        let factory: BuiltinGeyserPluginFactory = Arc::new(|| Box::new(TestPlugin::default()));
+
+        let name = load_builtin_plugin(&plugin_manager, &factory).unwrap();
+        assert_eq!(name, DUMMY_NAME);
+        let manager = plugin_manager.load();
+        assert_eq!(list_plugins(&manager).unwrap(), vec![DUMMY_NAME]);
+        assert!(manager.plugins().next().unwrap().is_builtin());
+        drop(manager);
+
+        let unload_error = unload_plugin(&plugin_manager, DUMMY_NAME).unwrap_err();
+        assert_eq!(
+            unload_error.message,
+            "The built-in plugin dummy cannot be unloaded"
+        );
+        let reload_error =
+            reload_plugin(&plugin_manager, DUMMY_NAME, TESTPLUGIN2_CONFIG).unwrap_err();
+        assert_eq!(
+            reload_error.message,
+            "The built-in plugin dummy cannot be reloaded"
+        );
+
+        let manager = plugin_manager.load();
+        assert_eq!(manager.plugins().len(), 1);
+        assert!(manager.plugins().next().unwrap().is_builtin());
+    }
+
+    #[test]
+    fn test_dynamic_plugin_name_cannot_duplicate_builtin() {
+        let plugin_manager = Arc::new(ArcSwap::new(Arc::new(GeyserPluginHost::default())));
+        let factory: BuiltinGeyserPluginFactory = Arc::new(|| Box::new(TestPlugin::default()));
+        load_builtin_plugin(&plugin_manager, &factory).unwrap();
+
+        let error = load_plugin(&plugin_manager, TESTPLUGIN_CONFIG).unwrap_err();
+        assert_eq!(
+            error.message,
+            "There already exists a plugin named dummy loaded. Did not load requested plugin"
+        );
+        assert_eq!(plugin_manager.load().plugins().len(), 1);
+        assert!(plugin_manager.load().plugins().next().unwrap().is_builtin());
+    }
+
+    #[test]
+    fn test_builtin_and_dynamic_plugins_coexist() {
+        let plugin_manager = Arc::new(ArcSwap::new(Arc::new(GeyserPluginHost::default())));
+        let factory: BuiltinGeyserPluginFactory = Arc::new(|| Box::new(TestPlugin::default()));
+        load_builtin_plugin(&plugin_manager, &factory).unwrap();
+
+        let dynamic_name = load_plugin(&plugin_manager, TESTPLUGIN2_CONFIG).unwrap();
+        assert_eq!(dynamic_name, ANOTHER_DUMMY_NAME);
+        assert_eq!(
+            list_plugins(&plugin_manager.load()).unwrap(),
+            vec![DUMMY_NAME, ANOTHER_DUMMY_NAME]
+        );
+        assert!(plugin_manager.load().plugins().next().unwrap().is_builtin());
+        assert!(!plugin_manager.load().plugins().nth(1).unwrap().is_builtin());
+
+        unload_plugin(&plugin_manager, ANOTHER_DUMMY_NAME).unwrap();
+        assert_eq!(
+            list_plugins(&plugin_manager.load()).unwrap(),
+            vec![DUMMY_NAME]
+        );
+        assert!(plugin_manager.load().plugins().next().unwrap().is_builtin());
+    }
+
+    #[test]
+    fn test_duplicate_builtin_names_are_rejected() {
+        let plugin_manager = Arc::new(ArcSwap::new(Arc::new(GeyserPluginHost::default())));
+        let factory: BuiltinGeyserPluginFactory = Arc::new(|| Box::new(TestPlugin::default()));
+        load_builtin_plugin(&plugin_manager, &factory).unwrap();
+
+        let error = load_builtin_plugin(&plugin_manager, &factory).unwrap_err();
+        assert_eq!(
+            error.message,
+            "There already exists a plugin named dummy loaded"
+        );
+        assert_eq!(plugin_manager.load().plugins().len(), 1);
     }
 
     #[test]

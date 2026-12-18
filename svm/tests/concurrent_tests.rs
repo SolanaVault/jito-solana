@@ -276,6 +276,7 @@ fn svm_concurrent() {
                     enable_return_data_recording: false,
                     enable_cpi_recording: false,
                     enable_transaction_balance_recording: false,
+                    enable_failure_provenance_recording: false,
                 },
                 ..Default::default()
             };

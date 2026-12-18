@@ -31,6 +31,7 @@ use {
         staked_nodes_updater_service::StakedNodesUpdaterService,
         tip_manager::{TipManager, TipManagerConfig},
         tpu_entry_notifier::TpuEntryNotifier,
+        tx_submit_api,
         validator::{BlockProductionMethod, GeneratorConfig},
     },
     agave_banking_stage_ingress_types::SchedulerPriorityFloor,
@@ -401,6 +402,7 @@ impl Tpu {
         );
 
         let bundle_account_locker = BundleAccountLocker::default();
+        let tx_submit_bundle_account_locker = bundle_account_locker.clone();
 
         let tip_manager = TipManager::new(tip_manager_config);
         let filter_keys = {
@@ -475,11 +477,13 @@ impl Tpu {
             ForwardAddressGetter::new(cluster_info.clone(), poh_recorder.clone()),
         );
 
+        let tx_submit_recorder = transaction_recorder.clone();
+        let tx_submit_transaction_status_sender = transaction_status_sender.clone();
         let bundle_stage = BundleStage::new(
             cluster_info,
             bank_forks.clone(),
             poh_recorder,
-            alpenglow_slot_clock,
+            alpenglow_slot_clock.clone(),
             transaction_recorder,
             verified_bundle_receiver,
             transaction_status_sender,
@@ -489,7 +493,7 @@ impl Tpu {
             tip_manager,
             bundle_account_locker,
             &block_builder_fee_info,
-            bam_enabled,
+            bam_enabled.clone(),
             prioritization_fee_cache.clone(),
             filter_keys.iter().copied().collect::<AHashSet<_>>(),
         );
@@ -504,6 +508,17 @@ impl Tpu {
                 key_notifiers.clone(),
             )
         });
+
+        tx_submit_api::init_tx_submit_api(
+            bam_enabled,
+            alpenglow_slot_clock,
+            poh_recorder.clone(),
+            bank_forks.clone(),
+            tx_submit_recorder,
+            tx_submit_bundle_account_locker,
+            cluster_info.clone(),
+            tx_submit_transaction_status_sender,
+        );
 
         let (entry_receiver, tpu_entry_notifier) =
             if let Some(entry_notification_sender) = entry_notification_sender {

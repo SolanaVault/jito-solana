@@ -21,9 +21,31 @@ pub struct AlpenglowSlotInfo {
 
 /// Lock-free shared access to the latest observed Alpenglow leader window.
 #[derive(Clone, Default)]
-pub struct SharedAlpenglowSlotClock(Arc<ArcSwapOption<AlpenglowSlotInfo>>);
+pub struct SharedAlpenglowSlotClock(
+    Arc<ArcSwapOption<AlpenglowSlotInfo>>,
+    Arc<ArcSwapOption<RecordingDeadline>>,
+);
+
+#[derive(Clone, Copy)]
+struct RecordingDeadline {
+    bank_id: u64,
+    deadline: Instant,
+}
 
 impl SharedAlpenglowSlotClock {
+    pub fn update_recording_deadline(&self, bank_id: u64, deadline: Instant) {
+        self.1
+            .store(Some(Arc::new(RecordingDeadline { bank_id, deadline })));
+    }
+
+    pub fn recording_deadline(&self, bank_id: u64) -> Option<Instant> {
+        self.1
+            .load()
+            .as_ref()
+            .filter(|d| d.bank_id == bank_id)
+            .map(|d| d.deadline)
+    }
+
     /// Updates the latest observed leader window.
     ///
     /// Duplicate, out-of-order, or recovery events within an already observed

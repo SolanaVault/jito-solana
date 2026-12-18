@@ -58,8 +58,7 @@ pub struct LoadedGeyserPlugin {
     // any code before returning from Drop. This means if the Geyser plugins
     // spawn threads that access the Library, those threads must be `join`ed
     // before the Geyser plugin returns from on_unload / Drop.
-    #[allow(dead_code)]
-    library: Library,
+    library: Option<Library>,
 }
 
 impl LoadedGeyserPlugin {
@@ -85,8 +84,25 @@ impl LoadedGeyserPlugin {
         Self {
             name: name.unwrap_or_else(|| plugin.name().to_owned()),
             plugin,
-            library,
+            library: Some(library),
         }
+    }
+
+    /// Loads a plugin compiled into this executable.
+    pub fn new_builtin(plugin: Box<dyn GeyserPlugin>) -> Self {
+        Self {
+            name: plugin.name().to_owned(),
+            plugin,
+            library: None,
+        }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.library.is_none()
+    }
+
+    pub fn entry_update_parent_notifications_enabled(&self) -> bool {
+        self.is_builtin() || self.entry_notifications_enabled()
     }
 
     pub fn name(&self) -> &str {
@@ -338,11 +354,16 @@ pub unsafe fn load_plugin_from_config(
 
     // SAFETY: The caller guarantees compatible library code and a valid, owned plugin pointer.
     let (plugin, lib) = unsafe {
-        let lib = Library::new(libpath)
+        info!(
+            "Opening Geyser plugin library {} from config {config_file}",
+            libpath.display()
+        );
+        let lib = Library::new(&libpath)
             .map_err(|e| GeyserPluginHostError::PluginLoadError(e.to_string()))?;
         let constructor: Symbol<PluginConstructor> = lib
             .get(b"_create_plugin")
             .map_err(|e| GeyserPluginHostError::PluginLoadError(e.to_string()))?;
+        info!("Invoking _create_plugin from {}", libpath.display());
         let plugin_raw = constructor();
         (Box::from_raw(plugin_raw), lib)
     };
