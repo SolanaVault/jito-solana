@@ -1,5 +1,8 @@
 use {
-    super::{transaction_priority_id::TransactionPriorityId, transaction_state::TransactionState},
+    super::{
+        packing::may_qualify_for_pacing_exception, transaction_priority_id::TransactionPriorityId,
+        transaction_state::TransactionState,
+    },
     crate::banking_stage::{
         scheduler_messages::{MaxAge, TransactionId},
         transaction_scheduler::bam_scheduler::MAX_PACKETS_PER_BUNDLE,
@@ -49,7 +52,12 @@ pub(crate) struct TransactionStateContainer<Tx: StaticTransactionWithMeta> {
     priority_queue: BTreeSet<TransactionPriorityId>,
     id_to_transaction_state: Slab<BatchIdOrTransactionState<Tx>>,
     next_arrival_order: u64,
+    indexed_lock_waiter_removals: u64,
+    parked_nonce_evictions: u64,
+    pacing_exception_arrivals: u64,
     held_transactions: Vec<TransactionPriorityId>,
+    // Known duplicates for the current bank are expendable under buffer pressure.
+    processed_holds: BTreeSet<TransactionPriorityId>,
     nonces_in_use: HashMap<Pubkey, TransactionPriorityId, PubkeyHasherBuilder>,
 }
 
@@ -80,6 +88,18 @@ pub(crate) trait StateContainer<Tx: StaticTransactionWithMeta> {
     fn queue_size(&self) -> usize;
 
     fn buffer_size(&self) -> usize;
+
+    /// Count bank-local duplicate holds that ingress can reclaim.
+    fn processed_hold_count(&self) -> usize;
+
+    /// Changes when a transaction leaves the container while in the lock wait index.
+    fn indexed_lock_waiter_removals(&self) -> u64;
+
+    /// Changes when a parked durable-nonce incumbent is intentionally evicted by ingress.
+    fn parked_nonce_evictions(&self) -> u64;
+
+    /// Changes when an admitted transaction may qualify for a packing soft-pacing exception.
+    fn pacing_exception_arrivals(&self) -> u64;
 
     /// Returns true if the queue is empty.
     fn is_empty(&self) -> bool;
@@ -138,7 +158,8 @@ pub(crate) trait StateContainer<Tx: StaticTransactionWithMeta> {
     /// Pushes transaction ids into the priority queue. If the queue if full,
     /// the lowest priority transactions will be dropped (removed from the
     /// queue and map) **after** all ids have been pushed.
-    /// Returns the number of dropped transactions.
+    /// Returns the number of ordinary transactions dropped for capacity.
+    /// Reclaiming a known duplicate does not count as dropping ordinary work.
     fn push_ids_into_queue(
         &mut self,
         priority_ids: impl Iterator<Item = TransactionPriorityId>,
@@ -146,6 +167,9 @@ pub(crate) trait StateContainer<Tx: StaticTransactionWithMeta> {
 
     /// Hold the tarnsaction until the next flush (next slot).
     fn hold_transaction(&mut self, priority_id: TransactionPriorityId);
+
+    /// Hold a known duplicate for the next bank. Evict it before ordinary work.
+    fn hold_processed_transaction(&mut self, priority_id: TransactionPriorityId);
 
     /// Remove transaction by id.
     fn remove_by_id(&mut self, id: TransactionId);
@@ -186,7 +210,11 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
             priority_queue: BTreeSet::new(),
             id_to_transaction_state: Slab::with_capacity(capacity + EXTRA_CAPACITY),
             next_arrival_order: 0,
+            indexed_lock_waiter_removals: 0,
+            parked_nonce_evictions: 0,
+            pacing_exception_arrivals: 0,
             held_transactions: Vec::with_capacity(capacity),
+            processed_holds: BTreeSet::new(),
             nonces_in_use: HashMap::with_hasher(PubkeyHasherBuilder::default()),
         }
     }
@@ -197,6 +225,22 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
 
     fn buffer_size(&self) -> usize {
         self.id_to_transaction_state.len()
+    }
+
+    fn processed_hold_count(&self) -> usize {
+        self.processed_holds.len()
+    }
+
+    fn indexed_lock_waiter_removals(&self) -> u64 {
+        self.indexed_lock_waiter_removals
+    }
+
+    fn parked_nonce_evictions(&self) -> u64 {
+        self.parked_nonce_evictions
+    }
+
+    fn pacing_exception_arrivals(&self) -> u64 {
+        self.pacing_exception_arrivals
     }
 
     fn is_empty(&self) -> bool {
@@ -265,16 +309,26 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
             .len()
             .saturating_sub(self.capacity);
 
+        let mut ordinary_drops = 0;
         for _ in 0..num_dropped {
-            let priority_id = self.priority_queue.pop_first().expect("queue is not empty");
-            self.remove_state(priority_id.id);
+            if let Some(duplicate) = self.processed_holds.pop_first() {
+                self.remove_state(duplicate.id);
+            } else {
+                let priority_id = self.priority_queue.pop_first().expect("queue is not empty");
+                self.remove_state(priority_id.id);
+                ordinary_drops += 1;
+            }
         }
 
-        num_dropped
+        ordinary_drops
     }
 
     fn hold_transaction(&mut self, priority_id: TransactionPriorityId) {
         self.held_transactions.push(priority_id);
+    }
+
+    fn hold_processed_transaction(&mut self, priority_id: TransactionPriorityId) {
+        self.processed_holds.insert(priority_id);
     }
 
     fn remove_by_id(&mut self, id: TransactionId) {
@@ -285,11 +339,13 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
         // Remove from queue if present. May not be present if the transaction was already popped
         // (in-flight/scheduling).
         self.priority_queue.remove(&priority_id);
+        self.processed_holds.remove(&priority_id);
     }
 
     fn flush_held_transactions(&mut self) {
         let mut held_transactions = core::mem::take(&mut self.held_transactions);
-        self.push_ids_into_queue(held_transactions.drain(..));
+        let processed_holds = core::mem::take(&mut self.processed_holds);
+        self.push_ids_into_queue(held_transactions.drain(..).chain(processed_holds));
         core::mem::swap(&mut self.held_transactions, &mut held_transactions);
     }
 
@@ -341,6 +397,52 @@ impl<Tx: StaticTransactionWithMeta> StateContainer<Tx> for TransactionStateConta
 }
 
 impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
+    /// Returns true when `id` is live in the priority queue and carries a durable-nonce
+    /// dwell anchor that requires exact current-leader-bank validation before eviction.
+    pub(crate) fn requires_exact_bank_nonce_replacement(
+        &self,
+        id: &TransactionPriorityId,
+        in_leader_bank: bool,
+    ) -> bool {
+        self.priority_queue.contains(id)
+            && matches!(
+                self.id_to_transaction_state.get(id.id),
+                Some(BatchIdOrTransactionState::TransactionState(state))
+                    if state.arrival_order() == id.arrival_order
+                        && state.priority() == id.priority
+                        && state.packing_nonce_dwell_until.is_some()
+                        && (in_leader_bank || !state.packing_nonce_dwell_in_hold)
+            )
+    }
+
+    /// Returns true when `id` is live, undispatched, parked in the packing scheduler's
+    /// blocked set, and neither queued nor held as a duplicate.
+    pub(crate) fn is_replaceably_parked(&self, id: &TransactionPriorityId) -> bool {
+        !self.priority_queue.contains(id)
+            && !self.processed_holds.contains(id)
+            && matches!(
+                self.id_to_transaction_state.get(id.id),
+                Some(BatchIdOrTransactionState::TransactionState(state))
+                    if state.arrival_order() == id.arrival_order
+                        && state.priority() == id.priority
+                        && state.packing_parked
+                        && state.available_transaction().is_some()
+            )
+    }
+
+    /// Removes a parked durable-nonce incumbent without inflating unexpected stale-entry
+    /// counters; the packing scheduler purges its blocked/index entry via
+    /// `parked_nonce_evictions()`.
+    pub(crate) fn remove_parked_nonce_by_id(&mut self, id: TransactionId) {
+        if let Some(state) = self.get_mut_transaction_state(id)
+            && state.packing_parked
+        {
+            state.packing_lock_indexed = false;
+            self.parked_nonce_evictions = self.parked_nonce_evictions.wrapping_add(1);
+        }
+        self.remove_by_id(id);
+    }
+
     /// Insert into the map, but NOT into the priority queue.
     /// Returns the priority id of the inserted transaction.
     pub(crate) fn insert_map_only(
@@ -351,6 +453,9 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
         self.next_arrival_order = self.next_arrival_order.wrapping_add(1);
         state.set_arrival_order(arrival_order);
         let priority = state.priority();
+        if may_qualify_for_pacing_exception(priority, state.cost()) {
+            self.pacing_exception_arrivals = self.pacing_exception_arrivals.wrapping_add(1);
+        }
         let entry = self.get_vacant_map_entry();
         let transaction_id = entry.key();
         entry.insert(BatchIdOrTransactionState::TransactionState(state));
@@ -412,7 +517,7 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
     }
 
     /// Insert a new transaction into the container's queues and maps.
-    /// Returns `true` if a packet was dropped due to capacity limits.
+    /// Returns `true` if ordinary work was dropped due to capacity limits.
     #[cfg(test)]
     pub(crate) fn insert_new_transaction(
         &mut self,
@@ -435,6 +540,10 @@ impl<Tx: StaticTransactionWithMeta> TransactionStateContainer<Tx> {
     fn remove_state(&mut self, id: TransactionId) -> TransactionPriorityId {
         match self.id_to_transaction_state.remove(id) {
             BatchIdOrTransactionState::TransactionState(state) => {
+                if state.packing_lock_indexed {
+                    self.indexed_lock_waiter_removals =
+                        self.indexed_lock_waiter_removals.wrapping_add(1);
+                }
                 let priority_id =
                     TransactionPriorityId::new(state.priority(), state.arrival_order(), id);
 

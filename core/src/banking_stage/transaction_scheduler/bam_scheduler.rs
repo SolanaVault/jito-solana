@@ -445,6 +445,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                     revert_on_error: false,
                     target_slot: 0,
                     admission: None,
+                    packing: None,
                 });
             work.ids.extend(batch_ids);
             // The entries were checked above and the container is exclusively borrowed.
@@ -1396,6 +1397,7 @@ mod tests {
                 revert_on_error: false,
                 target_slot: bank.slot(),
                 admission: None,
+                packing: None,
             });
         }
         // Reject the default blockhash before building work or growing a reused ID buffer.

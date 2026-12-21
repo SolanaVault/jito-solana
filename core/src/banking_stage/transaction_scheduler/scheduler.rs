@@ -5,11 +5,23 @@ use {
     },
     crate::banking_stage::decision_maker::BufferedPacketsDecision,
     solana_clock::Slot,
+    solana_runtime::bank::Bank,
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
-    std::num::Saturating,
+    std::{num::Saturating, sync::Arc, time::Instant},
 };
 
 pub(crate) trait Scheduler<Tx: TransactionWithMeta> {
+    /// Supplies bank identity and a wall-clock deadline before each scheduling pass.
+    fn set_scheduling_context(&mut self, _bank: &Arc<Bank>, _now: Instant, _deadline: Instant) {}
+
+    /// A scheduler with ordered reservations accounts for its own pacing and in-flight costs.
+    fn manages_cost_budget(&self) -> bool {
+        false
+    }
+
+    /// Return parked work and release bank references between leaders.
+    fn clear_scheduling_context<S: StateContainer<Tx>>(&mut self, _container: &mut S) {}
+
     /// Schedule transactions from `container`.
     /// pre-graph and pre-lock filters may be passed to be applied
     /// before specific actions internally.

@@ -1,5 +1,5 @@
 use {
-    crate::banking_stage::consumer::RetryableIndex,
+    crate::banking_stage::{consumer::RetryableIndex, transaction_scheduler::packing::PackingWork},
     jito_protos::proto::bam_types::TransactionCommittedResult,
     smallvec::SmallVec,
     solana_clock::{Epoch, Slot},
@@ -60,6 +60,8 @@ pub struct ConsumeWork<Tx> {
     pub revert_on_error: bool,
     /// Admission bank and cost results, taken when settled or returned for release.
     pub admission: Option<CostAdmission>,
+    /// Local packing estimates and an RAII guard for queued cost reservations.
+    pub packing: Option<Box<PackingWork>>,
 }
 
 /// Message: [Worker -> Scheduler]

@@ -123,6 +123,37 @@ mod tests {
     };
 
     #[test]
+    fn packing_modes_are_selectable_without_changing_the_default() {
+        let default_args = DefaultArgs::default();
+        for (name, method) in [
+            (
+                "central-scheduler-packing",
+                BlockProductionMethod::CentralSchedulerPacking,
+            ),
+            (
+                "central-scheduler-packing-indexed",
+                BlockProductionMethod::CentralSchedulerPackingIndexed,
+            ),
+        ] {
+            let matches = command(&default_args).get_matches_from(vec![
+                COMMAND,
+                "--block-production-method",
+                name,
+            ]);
+            let args = ManageBlockProductionArgs::from_clap_arg_match(&matches).unwrap();
+            assert_eq!(args.block_production_method, method);
+            assert_eq!(
+                serde_json::to_value(&method).unwrap(),
+                serde_json::json!(name)
+            );
+        }
+        assert_eq!(
+            BlockProductionMethod::default(),
+            BlockProductionMethod::CentralSchedulerGreedy
+        );
+    }
+
+    #[test]
     fn verify_args_struct_by_command_manage_block_production_default() {
         let default_args = DefaultArgs::default();
         let app = command(&default_args);

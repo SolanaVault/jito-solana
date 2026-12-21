@@ -217,6 +217,7 @@ impl<Tx> SchedulingCommon<Tx> {
             max_ages,
             revert_on_error: false,
             admission: None,
+            packing: None,
         };
         self.consume_work_senders[thread_index]
             .send(work)
@@ -307,7 +308,7 @@ impl<Tx: TransactionWithMeta> SchedulingCommon<Tx> {
 
     /// Mark a given `TransactionBatchId` as completed.
     /// This will update the internal tracking, including account locks.
-    fn complete_batch(&mut self, batch_id: TransactionBatchId, transactions: &[Tx]) {
+    pub(crate) fn complete_batch(&mut self, batch_id: TransactionBatchId, transactions: &[Tx]) {
         let thread_id = self.in_flight_tracker.complete_batch(batch_id);
         for transaction in transactions {
             let account_keys = transaction.account_keys();
@@ -322,6 +323,22 @@ impl<Tx: TransactionWithMeta> SchedulingCommon<Tx> {
                         .map(|key| (key, false)),
                 );
             self.account_locks.unlock_accounts(account_locks, thread_id);
+        }
+    }
+}
+
+impl<Tx> SchedulingCommon<Tx> {
+    pub(crate) fn recycle_vectors(
+        &mut self,
+        mut ids: Vec<TransactionId>,
+        mut txs: Vec<Tx>,
+        mut ages: Vec<MaxAge>,
+    ) {
+        ids.clear();
+        txs.clear();
+        ages.clear();
+        if self.batches.recycled_batches.len() < MAX_RECYCLED_BATCHES {
+            self.batches.recycled_batches.push((ids, txs, ages));
         }
     }
 }

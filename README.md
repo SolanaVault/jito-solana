@@ -16,6 +16,12 @@ git submodule update --init --recursive
 cargo build --locked --release -p agave-validator --bin agave-validator --features agave-unstable-api
 ```
 
+The optional `Scheduler improvements` commit adds two local packing modes.
+Use `--block-production-method central-scheduler-packing` for fee-aware
+packing or `central-scheduler-packing-indexed` for indexed lock wakeups.
+Both modes coordinate reservations with bundles and BAM. The default method
+is unchanged.
+
 # About
 
 This repository contains Jito's fork of the Solana validator.

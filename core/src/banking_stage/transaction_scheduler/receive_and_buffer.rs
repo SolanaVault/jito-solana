@@ -1,11 +1,14 @@
 use {
     super::{
+        packing::MAX_NONCE_DWELL_US,
+        transaction_priority_id::TransactionPriorityId,
         transaction_state::TransactionState,
         transaction_state_container::{
             StateContainer, TransactionViewState, TransactionViewStateContainer,
         },
     },
     crate::{
+        bam_dependencies::BamConnectionState,
         banking_stage::{
             consumer::Consumer, decision_maker::BufferedPacketsDecision, packet_bytes,
             scheduler_messages::MaxAge,
@@ -22,7 +25,7 @@ use {
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError},
     solana_accounts_db::account_locks::{TransactionAccountLockLimits, validate_account_locks},
     solana_address_lookup_table_interface::state::estimate_last_valid_slot,
-    solana_clock::{Epoch, Slot},
+    solana_clock::{BankId, Epoch, Slot},
     solana_ed25519_program as ed25519,
     solana_message::v0::LoadedAddresses,
     solana_perf::packet::bytes::Bytes,
@@ -38,7 +41,14 @@ use {
     solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
     solana_transaction::sanitized::MessageHash,
     solana_transaction_error::TransactionError,
-    std::{collections::HashSet, time::Instant},
+    std::{
+        collections::HashSet,
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        },
+        time::Instant,
+    },
 };
 
 #[derive(Debug)]
@@ -86,6 +96,8 @@ pub(crate) fn has_short_precompile_data(message: &impl SVMStaticMessage) -> bool
 pub(crate) struct PrecheckedTransaction {
     pub(crate) state: TransactionViewState,
     pub(crate) validated_nonce_address: Option<Pubkey>,
+    // Exact-bank provenance protects parked nonce replacement.
+    check_bank_id: BankId,
 }
 
 pub(crate) type PrecheckResult = Result<PrecheckedTransaction, IngressCheckError>;
@@ -98,6 +110,25 @@ pub(crate) fn contains_blacklisted_account<'a>(
         && account_keys
             .into_iter()
             .any(|key| filter_keys.contains(key))
+}
+
+pub(crate) struct CheckWork {
+    bytes: Bytes,
+}
+
+impl CheckWork {
+    pub(crate) fn new(bytes: Bytes) -> Self {
+        Self { bytes }
+    }
+
+    pub(crate) fn precheck(
+        self,
+        root_bank: &Bank,
+        working_bank: &Bank,
+        filter_keys: &HashSet<Pubkey>,
+    ) -> PrecheckResult {
+        precheck_transaction(self.bytes, root_bank, working_bank, filter_keys)
+    }
 }
 
 pub(crate) fn precheck_transaction(
@@ -154,6 +185,7 @@ pub(crate) fn precheck_transaction(
     Ok(PrecheckedTransaction {
         state,
         validated_nonce_address,
+        check_bank_id: u64::from(working_bank.bank_id()),
     })
 }
 
@@ -370,6 +402,16 @@ pub(crate) trait ReceiveAndBuffer {
         decision: &BufferedPacketsDecision,
     ) -> Result<ReceivingStats, DisconnectedError>;
 
+    /// TPU ingress can wait on an empty channel while BAM schedules, even with a leader bank.
+    fn receive_and_buffer_with_idle_wait(
+        &mut self,
+        container: &mut Self::Container,
+        decision: &BufferedPacketsDecision,
+        _allow_idle_wait: bool,
+    ) -> Result<ReceivingStats, DisconnectedError> {
+        self.receive_and_buffer_packets(container, decision)
+    }
+
     fn drain_check_results(
         &mut self,
         container: &mut Self::Container,
@@ -379,21 +421,34 @@ pub(crate) trait ReceiveAndBuffer {
 
 pub(crate) struct TransactionViewReceiveAndBuffer {
     receiver: BankingPacketReceiver,
-    check_work_sender: Sender<Bytes>,
+    check_work_sender: Sender<CheckWork>,
     check_result_receiver: Receiver<PrecheckResult>,
+    replace_parked_nonce: Option<Arc<AtomicU8>>,
+    nonce_dwell: Option<(Arc<AtomicU8>, Duration)>,
 }
 
 impl TransactionViewReceiveAndBuffer {
     pub(crate) fn new(
         receiver: BankingPacketReceiver,
-        check_work_sender: Sender<Bytes>,
+        check_work_sender: Sender<CheckWork>,
         check_result_receiver: Receiver<PrecheckResult>,
     ) -> Self {
         Self {
             receiver,
             check_work_sender,
             check_result_receiver,
+            replace_parked_nonce: None,
+            nonce_dwell: None,
         }
+    }
+
+    pub(crate) fn enable_replace_parked_nonce(&mut self, bam_state: Arc<AtomicU8>) {
+        self.replace_parked_nonce = Some(bam_state);
+    }
+
+    pub(crate) fn enable_nonce_dwell(&mut self, bam_state: Arc<AtomicU8>, dwell: Duration) {
+        let clamped = dwell.min(Duration::from_micros(MAX_NONCE_DWELL_US));
+        self.nonce_dwell = (!clamped.is_zero()).then_some((bam_state, clamped));
     }
 }
 
@@ -405,6 +460,15 @@ impl ReceiveAndBuffer for TransactionViewReceiveAndBuffer {
         &mut self,
         container: &mut Self::Container,
         decision: &BufferedPacketsDecision,
+    ) -> Result<ReceivingStats, DisconnectedError> {
+        self.receive_and_buffer_with_idle_wait(container, decision, false)
+    }
+
+    fn receive_and_buffer_with_idle_wait(
+        &mut self,
+        container: &mut Self::Container,
+        decision: &BufferedPacketsDecision,
+        allow_idle_wait: bool,
     ) -> Result<ReceivingStats, DisconnectedError> {
         const RECV_TIMEOUT: Duration = Duration::from_millis(10);
         const MAX_PACKET_RECEIVES: usize = 512;
@@ -420,7 +484,9 @@ impl ReceiveAndBuffer for TransactionViewReceiveAndBuffer {
         let should_block = match decision {
             BufferedPacketsDecision::Forward => true,
             BufferedPacketsDecision::ForwardAndHold => self.check_capacity() > 0,
-            BufferedPacketsDecision::Consume(_) | BufferedPacketsDecision::Hold => false,
+            BufferedPacketsDecision::Consume(_) | BufferedPacketsDecision::Hold => {
+                allow_idle_wait && self.check_capacity() > 0
+            }
         };
         if container.is_empty() && should_block {
             // TODO: Is it better to manually sleep instead, avoiding the locking
@@ -489,7 +555,29 @@ impl ReceiveAndBuffer for TransactionViewReceiveAndBuffer {
 
             match result {
                 Ok(transaction) => {
-                    Self::admit_prechecked_transaction(transaction, container, &mut stats)
+                    let current_leader_bank = decision.bank().map(|b| u64::from(b.bank_id()));
+                    let replace_parked_nonce_bank = self
+                        .replace_parked_nonce
+                        .as_ref()
+                        .filter(|bam| {
+                            bam.load(Ordering::Acquire) == BamConnectionState::Disconnected as u8
+                        })
+                        .and(current_leader_bank);
+                    let active_nonce_dwell = self
+                        .nonce_dwell
+                        .as_ref()
+                        .filter(|(bam, _)| {
+                            bam.load(Ordering::Acquire) == BamConnectionState::Disconnected as u8
+                        })
+                        .map(|(_, dwell)| (*dwell, Instant::now()));
+                    Self::admit_prechecked_transaction_with_nonce_policy(
+                        transaction,
+                        container,
+                        &mut stats,
+                        current_leader_bank,
+                        replace_parked_nonce_bank,
+                        active_nonce_dwell,
+                    );
                 }
                 Err(err) => stats.add_ingress_check_error(&err),
             }
@@ -544,13 +632,13 @@ impl TransactionViewReceiveAndBuffer {
     }
 
     fn process_packet_batch(
-        &self,
+        &mut self,
         batch: BankingPacketBatch,
         should_check: bool,
         stats: &mut ReceivingStats,
     ) -> Result<(), DisconnectedError> {
         for packet in batch.iter() {
-            let Some(work) = packet_bytes(packet) else {
+            let Some(bytes) = packet_bytes(packet) else {
                 continue;
             };
 
@@ -560,6 +648,7 @@ impl TransactionViewReceiveAndBuffer {
                 continue;
             }
 
+            let work = CheckWork::new(bytes);
             match self.check_work_sender.try_send(work) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
@@ -574,40 +663,83 @@ impl TransactionViewReceiveAndBuffer {
         Ok(())
     }
 
+    #[cfg(test)]
     fn admit_prechecked_transaction(
         prechecked_transaction: PrecheckedTransaction,
         container: &mut TransactionViewStateContainer,
         stats: &mut ReceivingStats,
-    ) {
+    ) -> Option<TransactionPriorityId> {
+        Self::admit_prechecked_transaction_with_nonce_policy(
+            prechecked_transaction,
+            container,
+            stats,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn admit_prechecked_transaction_with_nonce_policy(
+        prechecked_transaction: PrecheckedTransaction,
+        container: &mut TransactionViewStateContainer,
+        stats: &mut ReceivingStats,
+        current_leader_bank: Option<BankId>,
+        replace_parked_nonce_bank: Option<BankId>,
+        active_nonce_dwell: Option<(Duration, Instant)>,
+    ) -> Option<TransactionPriorityId> {
         let PrecheckedTransaction {
             state,
             validated_nonce_address,
+            check_bank_id,
+            ..
         } = prechecked_transaction;
         let priority = state.priority();
-
+        let should_drop_nonce = Self::should_drop_nonce(
+            state
+                .transaction()
+                .get_durable_nonce(true)
+                .map(|address| (*address, priority)),
+            validated_nonce_address,
+            check_bank_id,
+            current_leader_bank,
+            replace_parked_nonce_bank,
+            container,
+        );
         // Reject a nonce-like transaction if a higher-or-equal-priority conflict
-        // is queued, or any conflict is already in flight. We always pass `true`
-        // for `disallow_nonce_as_program_id` in line with our check function's
-        // forcing it on via `strict_nonce_checks`.
-        let nonce_priority = state
-            .transaction()
-            .get_durable_nonce(true)
-            .map(|address| (*address, priority));
-        if Self::should_drop_nonce(nonce_priority, container) {
+        // is queued, or any conflict is already in flight.
+        if should_drop_nonce {
             stats.num_dropped_on_nonce_dedup += 1;
-            return;
+            return None;
         }
 
         let priority_id = container.insert_map_only(state);
 
         // A validated nonce transaction is higher priority than any queued
-        // conflict. Evict that conflict only after all ingress checks passed.
+        // conflict (or a replaceably parked conflict when exact-bank replacement
+        // is enabled). Evict that conflict only after all ingress checks passed.
         if let Some(nonce_address) = validated_nonce_address {
-            if let Some(existing_nonce_priority_id) =
-                container.get_nonce_transaction_priority_id(&nonce_address)
+            let mut inherited_nonce_dwell_until = None;
+            if let Some(existing_nonce_priority_id) = container
+                .get_nonce_transaction_priority_id(&nonce_address)
+                .copied()
             {
                 stats.num_evicted_on_nonce_dedup += 1;
-                container.remove_by_id(existing_nonce_priority_id.id);
+                if let Some(incumbent) =
+                    container.get_mut_transaction_state(existing_nonce_priority_id.id)
+                {
+                    inherited_nonce_dwell_until = incumbent.packing_nonce_dwell_until;
+                }
+                if container.is_replaceably_parked(&existing_nonce_priority_id) {
+                    container.remove_parked_nonce_by_id(existing_nonce_priority_id.id);
+                } else {
+                    container.remove_by_id(existing_nonce_priority_id.id);
+                }
+            }
+            if let Some(state) = container.get_mut_transaction_state(priority_id.id) {
+                state.packing_nonce_dwell_until = inherited_nonce_dwell_until
+                    .or_else(|| active_nonce_dwell.map(|(dwell, admit_now)| admit_now + dwell));
+                state.packing_nonce_dwell_in_hold =
+                    state.packing_nonce_dwell_until.is_some() && current_leader_bank.is_none();
             }
             container.set_nonce_transaction_priority_id(&nonce_address, priority_id);
         }
@@ -615,17 +747,35 @@ impl TransactionViewReceiveAndBuffer {
         stats.num_dropped_on_capacity +=
             container.push_ids_into_queue(std::iter::once(priority_id));
         stats.num_buffered += 1;
+        Some(priority_id)
     }
 
     fn should_drop_nonce(
         nonce_priority: Option<(Pubkey, u64)>,
+        validated_nonce_address: Option<Pubkey>,
+        check_bank_id: BankId,
+        current_leader_bank: Option<BankId>,
+        replace_parked_nonce_bank: Option<BankId>,
         container: &TransactionViewStateContainer,
     ) -> bool {
         nonce_priority.is_some_and(|(address, priority)| {
             container
                 .get_nonce_transaction_priority_id(&address)
                 .is_some_and(|existing| {
-                    existing.priority >= priority || !container.is_queued(existing)
+                    if existing.priority >= priority {
+                        return true;
+                    }
+                    if container.is_queued(existing) {
+                        return validated_nonce_address == Some(address)
+                            && container.requires_exact_bank_nonce_replacement(
+                                existing,
+                                current_leader_bank.is_some(),
+                            )
+                            && current_leader_bank != Some(check_bank_id);
+                    }
+                    !(replace_parked_nonce_bank == Some(check_bank_id)
+                        && validated_nonce_address == Some(address)
+                        && container.is_replaceably_parked(existing))
                 })
         })
     }
@@ -798,8 +948,9 @@ mod tests {
             .buffer()
             .clone();
 
-        let PrecheckedTransaction { state, .. } =
-            precheck_transaction(bytes, &root_bank, &working_bank, &HashSet::new()).unwrap();
+        let PrecheckedTransaction { state, .. } = CheckWork::new(bytes)
+            .precheck(&root_bank, &working_bank, &HashSet::new())
+            .unwrap();
 
         for program in [static_program, table_program] {
             let programdata = Pubkey::find_program_address(
@@ -841,13 +992,18 @@ mod tests {
         let PrecheckedTransaction {
             state,
             validated_nonce_address,
-        } = precheck_transaction(bytes, &bank, &bank, &HashSet::new()).unwrap();
+            check_bank_id,
+            ..
+        } = CheckWork::new(bytes)
+            .precheck(&bank, &bank, &HashSet::new())
+            .unwrap();
 
         assert_runtime_view(state.transaction());
         assert_eq!(state.transaction().data().as_ptr(), bytes_ptr);
         assert_eq!(state.transaction().get_durable_nonce(true), None);
         assert_eq!(validated_nonce_address, None);
         assert_eq!(state.nonce_address(), None);
+        assert_eq!(check_bank_id, u64::from(bank.bank_id()));
     }
 
     #[test]
@@ -880,7 +1036,7 @@ mod tests {
             let packet = BytesPacket::from_data(transaction).unwrap();
 
             assert!(matches!(
-                precheck_transaction(packet.buffer().clone(), &bank, &bank, &HashSet::new()),
+                CheckWork::new(packet.buffer().clone()).precheck(&bank, &bank, &HashSet::new()),
                 Err(IngressCheckError::PacketHandling(
                     PacketHandlingError::Sanitization
                 ))
@@ -924,8 +1080,9 @@ mod tests {
             .unwrap()
             .buffer()
             .clone();
-        let checked =
-            precheck_transaction(bytes.clone(), &root, &working, &HashSet::new()).unwrap();
+        let checked = CheckWork::new(bytes.clone())
+            .precheck(&root, &working, &HashSet::new())
+            .unwrap();
         assert_eq!(
             checked.state.transaction().implicit_read_locks().is_empty(),
             root_active
@@ -1080,13 +1237,10 @@ mod tests {
             .send(to_single_banking_packet_batch(&Transaction::default()))
             .unwrap();
         let (work_sender, _work_receiver) = bounded(1);
-        work_sender.send(Bytes::new()).unwrap();
+        work_sender.send(CheckWork::new(Bytes::new())).unwrap();
         let (_result_sender, result_receiver) = bounded(1);
-        let mut receive_and_buffer = TransactionViewReceiveAndBuffer {
-            receiver,
-            check_work_sender: work_sender,
-            check_result_receiver: result_receiver,
-        };
+        let mut receive_and_buffer =
+            TransactionViewReceiveAndBuffer::new(receiver, work_sender, result_receiver);
         let mut container = TransactionViewStateContainer::with_capacity(1);
 
         let stats = receive_and_buffer
@@ -1108,11 +1262,8 @@ mod tests {
             .unwrap();
         let (work_sender, work_receiver) = bounded(1);
         let (_result_sender, result_receiver) = bounded(1);
-        let mut receive_and_buffer = TransactionViewReceiveAndBuffer {
-            receiver,
-            check_work_sender: work_sender,
-            check_result_receiver: result_receiver,
-        };
+        let mut receive_and_buffer =
+            TransactionViewReceiveAndBuffer::new(receiver, work_sender, result_receiver);
         let mut container = TransactionViewStateContainer::with_capacity(1);
 
         let first = receive_and_buffer
@@ -1778,6 +1929,33 @@ mod tests {
     const LOW_FEE: u64 = 1;
     const HIGH_FEE: u64 = 1_000_000;
 
+    #[test]
+    fn successor_nonce_fails_receipt_bank_and_passes_next_child_without_mutating_it() {
+        let (forks, mint) = test_bank_forks_with_fee();
+        let root = forks.read().unwrap().root_bank();
+        let (nonce, original) = create_nonce_identity(&forks, &mint.pubkey());
+        let leader = Arc::new(Bank::new_from_parent(root.clone(), *root.leader(), 1));
+        let successor = *DurableNonce::from_blockhash(&leader.last_blockhash()).as_hash();
+        let advance = create_nonce_transaction(&mint, &nonce, 0, original);
+        leader.process_transaction(&advance).unwrap();
+        let tx = create_nonce_transaction(&mint, &nonce, 2_000_000_000, successor);
+        let bytes = Bytes::from(wincode::serialize(&tx).unwrap());
+        let work = CheckWork::new(bytes.clone());
+        assert!(matches!(
+            work.precheck(&root, &leader, &HashSet::new()),
+            Err(IngressCheckError::Transaction(
+                TransactionError::BlockhashNotFound
+            ))
+        ));
+
+        leader.fill_bank_with_ticks_for_tests();
+        let child = Arc::new(Bank::new_from_parent(leader, *root.leader(), 2));
+        let original_balance = child.get_balance(&mint.pubkey());
+        let checked = precheck_transaction(bytes, &root, &child, &HashSet::new()).unwrap();
+        assert_eq!(checked.validated_nonce_address, Some(nonce));
+        assert_eq!(child.get_balance(&mint.pubkey()), original_balance);
+    }
+
     // sets up a nonce account in the bank for a true nonce transaction
     fn create_nonce_identity(
         bank_forks: &RwLock<BankForks>,
@@ -2306,5 +2484,468 @@ mod tests {
         assert!(container.is_queued(&nonce_entry));
 
         verify_container(&mut container, expected_len);
+    }
+
+    #[test]
+    fn test_replace_parked_nonce_exact_bank_and_guards() {
+        for case in [
+            "replace_parked_full_capacity",
+            "flag_disabled",
+            "stale_bank",
+            "pseudo_nonce",
+            "equal_priority",
+            "lower_priority",
+            "inflight",
+            "processed_hold",
+            "processed_hold_defense",
+            "held",
+        ] {
+            let (forks, mint) = test_bank_forks_with_fee();
+            let (nonce, durable) = create_nonce_identity(&forks, &mint.pubkey());
+            let bank = forks.read().unwrap().working_bank();
+            let bank_id = u64::from(bank.bank_id());
+            let precheck = |tx: &Transaction| {
+                CheckWork {
+                    bytes: Bytes::from(wincode::serialize(tx).unwrap()),
+                }
+                .precheck(&bank, &bank, &HashSet::new())
+                .unwrap()
+            };
+            let capacity = if case == "replace_parked_full_capacity" {
+                1
+            } else {
+                8
+            };
+            let mut container = TransactionViewStateContainer::with_capacity(capacity);
+            let mut stats = ReceivingStats::default();
+            let incumbent_fee = if case == "lower_priority" {
+                HIGH_FEE
+            } else {
+                LOW_FEE
+            };
+            let incumbent_tx = create_nonce_transaction(&mint, &nonce, incumbent_fee, durable);
+            let incumbent = precheck(&incumbent_tx);
+            let incumbent_id = TransactionViewReceiveAndBuffer::admit_prechecked_transaction(
+                incumbent,
+                &mut container,
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!(container.pop(), Some(incumbent_id));
+            match case {
+                "held" => container.hold_transaction(incumbent_id),
+                "processed_hold" => container.hold_processed_transaction(incumbent_id),
+                "processed_hold_defense" => {
+                    container
+                        .get_mut_transaction_state(incumbent_id.id)
+                        .unwrap()
+                        .packing_parked = true;
+                    container.hold_processed_transaction(incumbent_id);
+                }
+                "inflight" => {
+                    let state = container
+                        .get_mut_transaction_state(incumbent_id.id)
+                        .unwrap();
+                    state.packing_parked = true;
+                    state.take_transaction_for_scheduling();
+                }
+                _ => {
+                    let state = container
+                        .get_mut_transaction_state(incumbent_id.id)
+                        .unwrap();
+                    state.packing_parked = true;
+                    state.packing_lock_indexed = true;
+                }
+            }
+
+            let challenger_fee = match case {
+                "equal_priority" | "lower_priority" => LOW_FEE,
+                _ => HIGH_FEE,
+            };
+            let challenger_blockhash = if case == "pseudo_nonce" {
+                bank.last_blockhash()
+            } else {
+                durable
+            };
+            let challenger_tx =
+                create_nonce_transaction(&mint, &nonce, challenger_fee, challenger_blockhash);
+            let challenger = precheck(&challenger_tx);
+            let replace_bank = match case {
+                "flag_disabled" => None,
+                "stale_bank" => Some(bank_id.wrapping_add(1)),
+                _ => Some(bank_id),
+            };
+            let admitted =
+                TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                    challenger,
+                    &mut container,
+                    &mut stats,
+                    Some(bank_id),
+                    replace_bank,
+                    None,
+                );
+
+            if case == "replace_parked_full_capacity" {
+                let challenger_id = admitted.expect("expected parked replacement");
+                assert_eq!(stats.num_evicted_on_nonce_dedup, 1);
+                assert_eq!(stats.num_dropped_on_nonce_dedup, 0);
+                assert_eq!(stats.num_dropped_on_capacity, 0);
+                assert_eq!(container.parked_nonce_evictions(), 1);
+                assert_eq!(container.indexed_lock_waiter_removals(), 0);
+                assert!(container.is_queued(&challenger_id));
+                assert_eq!(
+                    container.get_nonce_transaction_priority_id(&nonce),
+                    Some(&challenger_id)
+                );
+            } else {
+                assert!(admitted.is_none(), "case={case}");
+                assert_eq!(stats.num_evicted_on_nonce_dedup, 0, "case={case}");
+                assert_eq!(stats.num_dropped_on_nonce_dedup, 1, "case={case}");
+                assert_eq!(container.parked_nonce_evictions(), 0, "case={case}");
+                assert_eq!(
+                    container.get_nonce_transaction_priority_id(&nonce),
+                    Some(&incumbent_id),
+                    "case={case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_receive_and_buffer_replace_parked_nonce_fences_bam_and_hold() {
+        let receive_with = |rx: &mut TransactionViewReceiveAndBuffer,
+                            container: &mut TransactionViewStateContainer,
+                            decision: &BufferedPacketsDecision| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stats = ReceivingStats::default();
+            loop {
+                stats.accumulate(rx.drain_check_results(container, decision));
+                stats.accumulate(rx.receive_and_buffer_packets(container, decision).unwrap());
+                if rx.receiver.is_empty() && num_check_results(&stats) == stats.num_received {
+                    return stats;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for check results"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        let (sender, receiver) = bounded(1024);
+        let (bank_forks, mint_keypair) = test_bank_forks_with_fee();
+        let (mut receive_and_buffer, mut container) =
+            setup_transaction_view_receive_and_buffer(receiver, bank_forks.clone());
+        let bam = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
+        receive_and_buffer.enable_replace_parked_nonce(bam.clone());
+        let (nonce_pubkey, durable) = create_nonce_identity(&bank_forks, &mint_keypair.pubkey());
+        let bank = bank_forks.read().unwrap().working_bank();
+        let consume = BufferedPacketsDecision::Consume(bank);
+
+        send_transactions(
+            &sender,
+            &[create_nonce_transaction(
+                &mint_keypair,
+                &nonce_pubkey,
+                LOW_FEE,
+                durable,
+            )],
+        );
+        assert_eq!(
+            receive_with(&mut receive_and_buffer, &mut container, &consume).num_buffered,
+            1
+        );
+        let incumbent = *container
+            .get_nonce_transaction_priority_id(&nonce_pubkey)
+            .unwrap();
+        assert_eq!(container.pop(), Some(incumbent));
+        container
+            .get_mut_transaction_state(incumbent.id)
+            .unwrap()
+            .packing_parked = true;
+
+        // Hold decision has no active consume bank.
+        send_transactions(
+            &sender,
+            &[create_nonce_transaction(
+                &mint_keypair,
+                &nonce_pubkey,
+                HIGH_FEE,
+                durable,
+            )],
+        );
+        let hold_stats = receive_with(
+            &mut receive_and_buffer,
+            &mut container,
+            &BufferedPacketsDecision::Hold,
+        );
+        assert_eq!(hold_stats.num_dropped_on_nonce_dedup, 1);
+        assert_eq!(hold_stats.num_evicted_on_nonce_dedup, 0);
+
+        // Non-disconnected BAM states must fence replacement even on active Consume.
+        for state in [
+            BamConnectionState::Connecting,
+            BamConnectionState::DrainingBlockEngine,
+            BamConnectionState::BlockEngineDrained,
+            BamConnectionState::Connected,
+        ] {
+            bam.store(state as u8, Ordering::Release);
+            send_transactions(
+                &sender,
+                &[create_nonce_transaction(
+                    &mint_keypair,
+                    &nonce_pubkey,
+                    HIGH_FEE,
+                    durable,
+                )],
+            );
+            let stats = receive_with(&mut receive_and_buffer, &mut container, &consume);
+            assert_eq!(stats.num_dropped_on_nonce_dedup, 1, "state={state:?}");
+            assert_eq!(stats.num_evicted_on_nonce_dedup, 0, "state={state:?}");
+        }
+
+        // Disconnected + active Consume replaces the parked incumbent.
+        bam.store(BamConnectionState::Disconnected as u8, Ordering::Release);
+        send_transactions(
+            &sender,
+            &[create_nonce_transaction(
+                &mint_keypair,
+                &nonce_pubkey,
+                HIGH_FEE,
+                durable,
+            )],
+        );
+        let stats = receive_with(&mut receive_and_buffer, &mut container, &consume);
+        assert_eq!(stats.num_buffered, 1);
+        assert_eq!(stats.num_evicted_on_nonce_dedup, 1);
+        assert_eq!(stats.num_dropped_on_nonce_dedup, 0);
+        assert_eq!(container.parked_nonce_evictions(), 1);
+        let current = *container
+            .get_nonce_transaction_priority_id(&nonce_pubkey)
+            .unwrap();
+        assert_ne!(current, incumbent);
+        assert!(container.is_queued(&current));
+    }
+
+    #[test]
+    fn test_queued_nonce_replacement_inherits_dwell_deadline() {
+        let (forks, mint) = test_bank_forks_with_fee();
+        let (nonce, durable) = create_nonce_identity(&forks, &mint.pubkey());
+        let bank = forks.read().unwrap().working_bank();
+        let precheck = |fee: u64| {
+            let tx = create_nonce_transaction(&mint, &nonce, fee, durable);
+            CheckWork {
+                bytes: Bytes::from(wincode::serialize(&tx).unwrap()),
+            }
+            .precheck(&bank, &bank, &HashSet::new())
+            .unwrap()
+        };
+        let mut container = TransactionViewStateContainer::with_capacity(8);
+        let mut stats = ReceivingStats::default();
+        let incumbent_id = TransactionViewReceiveAndBuffer::admit_prechecked_transaction(
+            precheck(LOW_FEE),
+            &mut container,
+            &mut stats,
+        )
+        .unwrap();
+        let anchor = Instant::now() + Duration::from_millis(1);
+        container
+            .get_mut_transaction_state(incumbent_id.id)
+            .unwrap()
+            .packing_nonce_dwell_until = Some(anchor);
+
+        let challenger_id =
+            TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                precheck(HIGH_FEE),
+                &mut container,
+                &mut stats,
+                Some(u64::from(bank.bank_id())),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_ne!(challenger_id, incumbent_id);
+        assert_eq!(
+            container
+                .get_mut_transaction_state(challenger_id.id)
+                .unwrap()
+                .packing_nonce_dwell_until,
+            Some(anchor)
+        );
+    }
+
+    #[test]
+    fn test_dwelling_nonce_requires_exact_bank_and_anchors_at_admission() {
+        let (forks, mint) = test_bank_forks_with_fee();
+        let (nonce, durable) = create_nonce_identity(&forks, &mint.pubkey());
+        let (hold_nonce, hold_durable) = create_nonce_identity(&forks, &mint.pubkey());
+        let parent = forks.read().unwrap().working_bank();
+        // Two sibling banks at the same slot with distinct bank IDs and nonce values.
+        let retired_bank = Arc::new(Bank::new_from_parent(
+            parent.clone(),
+            solana_leader_schedule::SlotLeader::new_unique(),
+            parent.slot() + 1,
+        ));
+        let current_bank = Arc::new(Bank::new_from_parent(
+            parent,
+            solana_leader_schedule::SlotLeader::new_unique(),
+            retired_bank.slot(),
+        ));
+        assert_eq!(retired_bank.slot(), current_bank.slot());
+        assert_ne!(retired_bank.bank_id(), current_bank.bank_id());
+
+        // Store a distinct nonce value in `current_bank` so `retired_bank` and `current_bank`
+        // validate different durable nonce blockhashes at the same slot.
+        let current_nonce_data = nonce::state::Data::new(
+            mint.pubkey(),
+            DurableNonce::from_blockhash(&Hash::new_unique()),
+            5_000,
+        );
+        let current_nonce_hash = current_nonce_data.blockhash();
+        let current_nonce_account = AccountSharedData::new_data(
+            current_bank.get_minimum_balance_for_rent_exemption(nonce::state::State::size()),
+            &nonce::versions::Versions::new(nonce::state::State::Initialized(current_nonce_data)),
+            &system_program::id(),
+        )
+        .unwrap();
+        current_bank.store_account(&nonce, &current_nonce_account);
+        assert_ne!(current_nonce_hash, durable);
+
+        let precheck_on = |bank: &Arc<Bank>, fee: u64, blockhash: Hash| {
+            let tx = create_nonce_transaction(&mint, &nonce, fee, blockhash);
+            CheckWork {
+                bytes: Bytes::from(wincode::serialize(&tx).unwrap()),
+            }
+            .precheck(bank, bank, &HashSet::new())
+            .unwrap()
+        };
+
+        let mut container = TransactionViewStateContainer::with_capacity(8);
+        let mut stats = ReceivingStats::default();
+        let current_bank_id = u64::from(current_bank.bank_id());
+        let t0 = Instant::now();
+        let dwell = Duration::from_millis(1);
+
+        // Fresh validated nonce gets anchored immediately at admission.
+        let incumbent_id =
+            TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                precheck_on(&current_bank, LOW_FEE, current_nonce_hash),
+                &mut container,
+                &mut stats,
+                Some(current_bank_id),
+                None,
+                Some((dwell, t0)),
+            )
+            .unwrap();
+        assert_eq!(
+            container
+                .get_mut_transaction_state(incumbent_id.id)
+                .unwrap()
+                .packing_nonce_dwell_until,
+            Some(t0 + dwell)
+        );
+
+        // Higher-priority challenger checked on the retired same-slot bank is rejected.
+        let stale = TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+            precheck_on(&retired_bank, HIGH_FEE, durable),
+            &mut container,
+            &mut stats,
+            Some(current_bank_id),
+            None,
+            Some((dwell, t0 + Duration::from_micros(200))),
+        );
+        assert!(stale.is_none());
+        assert_eq!(stats.num_dropped_on_nonce_dedup, 1);
+        assert_eq!(
+            container.get_nonce_transaction_priority_id(&nonce),
+            Some(&incumbent_id)
+        );
+
+        // Without a current leader bank (`None`), the Consume-dwelling incumbent is still guarded.
+        let no_leader =
+            TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                precheck_on(&current_bank, HIGH_FEE, current_nonce_hash),
+                &mut container,
+                &mut stats,
+                None,
+                None,
+                Some((dwell, t0 + Duration::from_micros(250))),
+            );
+        assert!(no_leader.is_none());
+        assert_eq!(
+            container.get_nonce_transaction_priority_id(&nonce),
+            Some(&incumbent_id)
+        );
+
+        // Exact-bank higher-priority challenger replaces it and inherits the admission anchor.
+        let exact =
+            TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                precheck_on(&current_bank, HIGH_FEE, current_nonce_hash),
+                &mut container,
+                &mut stats,
+                Some(current_bank_id),
+                None,
+                Some((dwell, t0 + Duration::from_micros(400))),
+            )
+            .unwrap();
+        assert_ne!(exact, incumbent_id);
+        assert_eq!(
+            container
+                .get_mut_transaction_state(exact.id)
+                .unwrap()
+                .packing_nonce_dwell_until,
+            Some(t0 + dwell)
+        );
+
+        // Hold admissions still allow queued replacement while preserving the admission anchor,
+        // and switch to exact-bank protection once a leader bank opens.
+        let hold_bank = current_bank.clone();
+        let hold_precheck = |fee: u64| {
+            let tx = create_nonce_transaction(&mint, &hold_nonce, fee, hold_durable);
+            CheckWork {
+                bytes: Bytes::from(wincode::serialize(&tx).unwrap()),
+            }
+            .precheck(&hold_bank, &hold_bank, &HashSet::new())
+            .unwrap()
+        };
+        let hold_inc =
+            TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                hold_precheck(LOW_FEE),
+                &mut container,
+                &mut stats,
+                None,
+                None,
+                Some((dwell, t0)),
+            )
+            .unwrap();
+        let hold_rep =
+            TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                hold_precheck(HIGH_FEE),
+                &mut container,
+                &mut stats,
+                None,
+                None,
+                Some((dwell, t0 + Duration::from_micros(300))),
+            )
+            .unwrap();
+        assert_ne!(hold_rep, hold_inc);
+        assert_eq!(
+            container
+                .get_mut_transaction_state(hold_rep.id)
+                .unwrap()
+                .packing_nonce_dwell_until,
+            Some(t0 + dwell)
+        );
+        // Once a different leader bank opens, the Hold-anchored nonce requires exact-bank check.
+        let hold_stale =
+            TransactionViewReceiveAndBuffer::admit_prechecked_transaction_with_nonce_policy(
+                hold_precheck(HIGH_FEE + 1_000),
+                &mut container,
+                &mut stats,
+                Some(u64::from(hold_bank.bank_id()).wrapping_add(1)),
+                None,
+                Some((dwell, t0 + Duration::from_micros(500))),
+            );
+        assert!(hold_stale.is_none());
     }
 }
