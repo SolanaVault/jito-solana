@@ -10,7 +10,7 @@ use {
     solana_loader_v4_interface::state::{LoaderV4State, LoaderV4Status},
     solana_program_runtime::{
         loaded_programs::{ProgramCacheForTxBatch, ProgramRuntimeEnvironment, ProgramToLoad},
-        program_cache_entry::{ProgramCacheEntry, ProgramCacheEntryOwner},
+        program_cache_entry::{ProgramCacheEntry, ProgramCacheEntryOwner, ProgramCacheEntryType},
     },
     solana_pubkey::Pubkey,
     solana_sbpf::elf_parser::consts::ELFMAG,
@@ -19,16 +19,212 @@ use {
     solana_svm_timings::ExecuteTimings,
     solana_svm_type_overrides::sync::Arc,
     solana_transaction_error::{TransactionError, TransactionResult},
-    std::sync::atomic::Ordering,
+    std::{collections::VecDeque, sync::atomic::Ordering},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ProgramAccountLoadResult {
     InvalidAccountData(ProgramCacheEntryOwner),
     ProgramOfLoaderV1(AccountSharedData),
     ProgramOfLoaderV2(AccountSharedData),
     ProgramOfLoaderV3(AccountSharedData, AccountSharedData, Slot),
     ProgramOfLoaderV4(AccountSharedData, Slot),
+}
+
+impl ProgramAccountLoadResult {
+    fn data_len(&self) -> usize {
+        match self {
+            Self::InvalidAccountData(_) => 0,
+            Self::ProgramOfLoaderV1(account)
+            | Self::ProgramOfLoaderV2(account)
+            | Self::ProgramOfLoaderV4(account, _) => account.data().len(),
+            Self::ProgramOfLoaderV3(program, programdata, _) => program
+                .data()
+                .len()
+                .saturating_add(programdata.data().len()),
+        }
+    }
+}
+
+/// A bounded cache of programs compiled exclusively for transaction simulation.
+///
+/// Unlike the global program cache, this cache never participates in cooperative
+/// loading and never publishes entries to transaction processing. Cache entries
+/// retain the account snapshots from which they were compiled, allowing a lookup
+/// to cheaply and conservatively reject stale programs without hashing program
+/// data on every simulation.
+#[derive(Debug)]
+pub struct SimulationProgramCache {
+    entries: VecDeque<SimulationProgramCacheEntry>,
+    account_bytes: usize,
+    max_entries: usize,
+    max_account_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[derive(Debug)]
+struct SimulationProgramCacheEntry {
+    program_id: Pubkey,
+    account_snapshot: ProgramAccountLoadResult,
+    deployment_slot: Slot,
+    environment: ProgramRuntimeEnvironment,
+    program: Arc<ProgramCacheEntry>,
+}
+
+impl SimulationProgramCache {
+    pub fn new(max_entries: usize, max_account_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(max_entries),
+            account_bytes: 0,
+            max_entries,
+            max_account_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn hit_count(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn miss_count(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn eviction_count(&self) -> u64 {
+        self.evictions
+    }
+
+    fn get(
+        &mut self,
+        program_id: &Pubkey,
+        account_snapshot: &ProgramAccountLoadResult,
+        deployment_slot: Slot,
+        environment: &ProgramRuntimeEnvironment,
+    ) -> Option<Arc<ProgramCacheEntry>> {
+        let position = self.entries.iter().position(|entry| {
+            entry.program_id == *program_id
+                && entry.deployment_slot == deployment_slot
+                && entry.environment == *environment
+                && same_program_account_snapshot(&entry.account_snapshot, account_snapshot)
+        });
+
+        if let Some(position) = position {
+            self.hits = self.hits.saturating_add(1);
+            let entry = self
+                .entries
+                .remove(position)
+                .expect("simulation program cache position must exist");
+            let program = Arc::clone(&entry.program);
+            self.entries.push_back(entry);
+            Some(program)
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        program_id: Pubkey,
+        account_snapshot: ProgramAccountLoadResult,
+        deployment_slot: Slot,
+        environment: ProgramRuntimeEnvironment,
+        program: Arc<ProgramCacheEntry>,
+    ) {
+        let account_bytes = account_snapshot.data_len();
+        if self.max_entries == 0
+            || account_bytes > self.max_account_bytes
+            || self.max_account_bytes == 0
+        {
+            return;
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.account_bytes.saturating_add(account_bytes) > self.max_account_bytes
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.account_bytes = self
+                .account_bytes
+                .saturating_sub(evicted.account_snapshot.data_len());
+            self.evictions = self.evictions.saturating_add(1);
+        }
+
+        self.account_bytes = self.account_bytes.saturating_add(account_bytes);
+        self.entries.push_back(SimulationProgramCacheEntry {
+            program_id,
+            account_snapshot,
+            deployment_slot,
+            environment,
+            program,
+        });
+    }
+}
+
+fn same_account_snapshot(left: &AccountSharedData, right: &AccountSharedData) -> bool {
+    // AccountSharedData clones share an Arc<Vec<u8>>. Retaining `left` pins that
+    // allocation, so an in-place account update uses copy-on-write and changes
+    // this pointer; pinning also prevents allocator-address reuse (ABA).
+    left.lamports() == right.lamports()
+        && left.owner() == right.owner()
+        && left.executable() == right.executable()
+        && left.rent_epoch() == right.rent_epoch()
+        && left.data().len() == right.data().len()
+        && std::ptr::eq(left.data().as_ptr(), right.data().as_ptr())
+}
+
+fn same_program_account_snapshot(
+    left: &ProgramAccountLoadResult,
+    right: &ProgramAccountLoadResult,
+) -> bool {
+    match (left, right) {
+        (
+            ProgramAccountLoadResult::InvalidAccountData(left_owner),
+            ProgramAccountLoadResult::InvalidAccountData(right_owner),
+        ) => left_owner == right_owner,
+        (
+            ProgramAccountLoadResult::ProgramOfLoaderV1(left),
+            ProgramAccountLoadResult::ProgramOfLoaderV1(right),
+        )
+        | (
+            ProgramAccountLoadResult::ProgramOfLoaderV2(left),
+            ProgramAccountLoadResult::ProgramOfLoaderV2(right),
+        ) => same_account_snapshot(left, right),
+        (
+            ProgramAccountLoadResult::ProgramOfLoaderV3(
+                left_program,
+                left_programdata,
+                left_deployment_slot,
+            ),
+            ProgramAccountLoadResult::ProgramOfLoaderV3(
+                right_program,
+                right_programdata,
+                right_deployment_slot,
+            ),
+        ) => {
+            left_deployment_slot == right_deployment_slot
+                && same_account_snapshot(left_program, right_program)
+                && same_account_snapshot(left_programdata, right_programdata)
+        }
+        (
+            ProgramAccountLoadResult::ProgramOfLoaderV4(left, left_deployment_slot),
+            ProgramAccountLoadResult::ProgramOfLoaderV4(right, right_deployment_slot),
+        ) => left_deployment_slot == right_deployment_slot && same_account_snapshot(left, right),
+        _ => false,
+    }
 }
 
 pub(crate) fn load_program_accounts<CB: AccountLoadCallback>(
@@ -103,6 +299,72 @@ pub fn load_program_with_pubkey<CB: AccountLoadCallback>(
     current_slot: Slot,
     execute_timings: &mut ExecuteTimings,
 ) -> Option<Arc<ProgramCacheEntry>> {
+    let load_result = load_program_accounts(callbacks, pubkey)?;
+    Some(load_program_from_account_snapshot(
+        program_runtime_environment,
+        pubkey,
+        current_slot,
+        execute_timings,
+        load_result,
+    ))
+}
+
+/// Loads a program for simulation, consulting an isolated compiled-program
+/// cache after the global program cache has missed.
+pub(crate) fn load_program_with_pubkey_for_simulation<CB: AccountLoadCallback>(
+    callbacks: &CB,
+    program_runtime_environment: &ProgramRuntimeEnvironment,
+    pubkey: &Pubkey,
+    current_slot: Slot,
+    execute_timings: &mut ExecuteTimings,
+    simulation_program_cache: &mut SimulationProgramCache,
+) -> Option<Arc<ProgramCacheEntry>> {
+    let load_result = load_program_accounts(callbacks, pubkey)?;
+    let deployment_slot = match &load_result {
+        ProgramAccountLoadResult::ProgramOfLoaderV3(_, _, slot)
+        | ProgramAccountLoadResult::ProgramOfLoaderV4(_, slot) => *slot,
+        _ => 0,
+    };
+    if let Some(loaded_program) = simulation_program_cache.get(
+        pubkey,
+        &load_result,
+        deployment_slot,
+        program_runtime_environment,
+    ) {
+        loaded_program.update_access_slot(current_slot);
+        return Some(loaded_program);
+    }
+
+    let account_snapshot = load_result.clone();
+    let loaded_program = load_program_from_account_snapshot(
+        program_runtime_environment,
+        pubkey,
+        current_slot,
+        execute_timings,
+        load_result,
+    );
+
+    // Tombstones can depend on the current slot and are cheap compared with a
+    // verified/JIT-compiled executable, so retain only successfully loaded programs.
+    if matches!(&loaded_program.program, ProgramCacheEntryType::Loaded(_)) {
+        simulation_program_cache.insert(
+            *pubkey,
+            account_snapshot,
+            deployment_slot,
+            ProgramRuntimeEnvironment::clone(program_runtime_environment),
+            Arc::clone(&loaded_program),
+        );
+    }
+    Some(loaded_program)
+}
+
+fn load_program_from_account_snapshot(
+    program_runtime_environment: &ProgramRuntimeEnvironment,
+    pubkey: &Pubkey,
+    current_slot: Slot,
+    execute_timings: &mut ExecuteTimings,
+    load_result: ProgramAccountLoadResult,
+) -> Arc<ProgramCacheEntry> {
     #[cfg(feature = "metrics")]
     let mut load_program_metrics = LoadProgramMetrics {
         program_id: pubkey.to_string(),
@@ -111,7 +373,6 @@ pub fn load_program_with_pubkey<CB: AccountLoadCallback>(
     #[cfg(not(feature = "metrics"))]
     let _ = execute_timings;
 
-    let load_result = load_program_accounts(callbacks, pubkey)?;
     let loaded_program = match load_result {
         ProgramAccountLoadResult::InvalidAccountData(owner) => {
             Ok(ProgramCacheEntry::new_closed_tombstone(current_slot, owner))
@@ -184,7 +445,7 @@ pub fn load_program_with_pubkey<CB: AccountLoadCallback>(
 
     #[cfg(feature = "metrics")]
     load_program_metrics.submit_datapoint(&mut execute_timings.details);
-    Some(Arc::new(loaded_program))
+    Arc::new(loaded_program)
 }
 
 fn get_program_deployment_slot<CB: AccountLoadCallback>(
@@ -618,6 +879,178 @@ mod tests {
             assert_eq!(program, program_account);
             assert_eq!(deployment_slot, 9);
         }
+    }
+
+    #[test]
+    fn test_simulation_program_cache_reuses_compiled_program() {
+        let key = Pubkey::new_unique();
+        let mock_bank = MockBankCallback::default();
+        let program_data = load_test_program();
+        let mut program_account = AccountSharedData::new(1, program_data.len(), &bpf_loader::id());
+        program_account.set_data_from_slice(&program_data);
+        program_account.set_executable(true);
+        mock_bank
+            .account_shared_data
+            .borrow_mut()
+            .insert(key, program_account);
+
+        let environment = get_mock_program_runtime_environment();
+        let mut cache = SimulationProgramCache::new(2, usize::MAX);
+        let first = load_program_with_pubkey_for_simulation(
+            &mock_bank,
+            &environment,
+            &key,
+            10,
+            &mut ExecuteTimings::default(),
+            &mut cache,
+        )
+        .unwrap();
+        let second = load_program_with_pubkey_for_simulation(
+            &mock_bank,
+            &environment,
+            &key,
+            11,
+            &mut ExecuteTimings::default(),
+            &mut cache,
+        )
+        .unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.hit_count(), 1);
+        assert_eq!(cache.miss_count(), 1);
+    }
+
+    #[test]
+    fn test_simulation_program_cache_rejects_changed_account_and_environment() {
+        let key = Pubkey::new_unique();
+        let environment = get_mock_program_runtime_environment();
+        let other_environment = ProgramRuntimeEnvironment::from(BuiltinProgram::new_mock());
+        let account = AccountSharedData::new(1, 16, &bpf_loader::id());
+        let snapshot = ProgramAccountLoadResult::ProgramOfLoaderV2(account.clone());
+        let program = Arc::new(ProgramCacheEntry::new_closed_tombstone(
+            1,
+            ProgramCacheEntryOwner::LoaderV2,
+        ));
+        let mut cache = SimulationProgramCache::new(2, usize::MAX);
+        cache.insert(
+            key,
+            snapshot.clone(),
+            7,
+            environment.clone(),
+            Arc::clone(&program),
+        );
+
+        assert!(cache.get(&key, &snapshot, 7, &other_environment).is_none());
+
+        // The contents are equal, but this independently allocated account is
+        // not the retained Bank account snapshot and must conservatively miss.
+        let rematerialized = ProgramAccountLoadResult::ProgramOfLoaderV2(AccountSharedData::new(
+            1,
+            16,
+            &bpf_loader::id(),
+        ));
+        assert!(cache.get(&key, &rematerialized, 7, &environment).is_none());
+
+        // Account clones share their immutable data allocation and are exact hits.
+        assert!(Arc::ptr_eq(
+            &cache.get(&key, &snapshot, 7, &environment).unwrap(),
+            &program,
+        ));
+    }
+
+    #[test]
+    fn test_simulation_program_cache_rejects_changed_programdata() {
+        let key = Pubkey::new_unique();
+        let environment = get_mock_program_runtime_environment();
+        let program_account = AccountSharedData::new(1, 16, &bpf_loader_upgradeable::id());
+        let programdata_account = AccountSharedData::new(1, 32, &bpf_loader_upgradeable::id());
+        let snapshot = ProgramAccountLoadResult::ProgramOfLoaderV3(
+            program_account.clone(),
+            programdata_account,
+            5,
+        );
+        let program = Arc::new(ProgramCacheEntry::new_closed_tombstone(
+            5,
+            ProgramCacheEntryOwner::LoaderV3,
+        ));
+        let mut cache = SimulationProgramCache::new(2, usize::MAX);
+        cache.insert(key, snapshot.clone(), 7, environment.clone(), program);
+
+        let changed_programdata = ProgramAccountLoadResult::ProgramOfLoaderV3(
+            program_account,
+            AccountSharedData::new(1, 32, &bpf_loader_upgradeable::id()),
+            5,
+        );
+        assert!(
+            cache
+                .get(&key, &changed_programdata, 7, &environment)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_simulation_program_cache_lru_eviction() {
+        let environment = get_mock_program_runtime_environment();
+        let mut cache = SimulationProgramCache::new(2, usize::MAX);
+        let keys = [
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        ];
+        let snapshots = keys.map(|_| {
+            ProgramAccountLoadResult::ProgramOfLoaderV2(AccountSharedData::new(
+                1,
+                16,
+                &bpf_loader::id(),
+            ))
+        });
+
+        for index in 0..2 {
+            cache.insert(
+                keys[index],
+                snapshots[index].clone(),
+                index as Slot,
+                environment.clone(),
+                Arc::new(ProgramCacheEntry::new_closed_tombstone(
+                    index as Slot,
+                    ProgramCacheEntryOwner::LoaderV2,
+                )),
+            );
+        }
+        assert!(
+            cache
+                .get(&keys[0], &snapshots[0], 0, &environment)
+                .is_some()
+        );
+        cache.insert(
+            keys[2],
+            snapshots[2].clone(),
+            2,
+            environment.clone(),
+            Arc::new(ProgramCacheEntry::new_closed_tombstone(
+                2,
+                ProgramCacheEntryOwner::LoaderV2,
+            )),
+        );
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.eviction_count(), 1);
+        assert!(
+            cache
+                .get(&keys[1], &snapshots[1], 1, &environment)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&keys[0], &snapshots[0], 0, &environment)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(&keys[2], &snapshots[2], 2, &environment)
+                .is_some()
+        );
     }
 
     #[test]

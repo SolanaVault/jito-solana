@@ -8,7 +8,10 @@ use {
         },
         account_overrides::AccountOverrides,
         nonce_info::NonceInfo,
-        program_loader::{filter_executable_program_accounts, load_program_with_pubkey},
+        program_loader::{
+            SimulationProgramCache, filter_executable_program_accounts, load_program_with_pubkey,
+            load_program_with_pubkey_for_simulation,
+        },
         rollback_accounts::RollbackAccounts,
         transaction_account_state_info::{
             TransactionAccountStateInfo, get_uninitialized_accounts_size, verify_changes,
@@ -104,6 +107,10 @@ pub struct ExecutionRecordingConfig {
     pub enable_log_recording: bool,
     pub enable_return_data_recording: bool,
     pub enable_transaction_balance_recording: bool,
+    /// Retain only stable invoke/success/failure records and the authenticated
+    /// profitability marker. This is mutually useful with log recording for
+    /// low-latency admission classification.
+    pub enable_failure_provenance_recording: bool,
 }
 
 impl ExecutionRecordingConfig {
@@ -113,6 +120,7 @@ impl ExecutionRecordingConfig {
             enable_log_recording: option,
             enable_cpi_recording: option,
             enable_transaction_balance_recording: option,
+            enable_failure_provenance_recording: false,
         }
     }
 }
@@ -490,6 +498,55 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         program_cache_for_tx_batch: &mut ProgramCacheForTxBatch,
         replenish_program_cache: bool,
     ) -> LoadAndExecuteSanitizedTransactionsOutput {
+        self.load_and_execute_sanitized_transactions_with_program_caches_internal(
+            callbacks,
+            sanitized_txs,
+            check_results,
+            environment,
+            config,
+            program_cache_for_tx_batch,
+            replenish_program_cache,
+            None,
+        )
+    }
+
+    pub fn load_and_execute_sanitized_transactions_with_simulation_program_cache<
+        CB: TransactionProcessingCallback + InvokeContextCallback,
+    >(
+        &self,
+        callbacks: &CB,
+        sanitized_txs: &[impl SVMTransaction],
+        check_results: Vec<TransactionCheckResult>,
+        environment: &TransactionProcessingEnvironment,
+        config: &TransactionProcessingConfig,
+        program_cache_for_tx_batch: &mut ProgramCacheForTxBatch,
+        simulation_program_cache: &mut SimulationProgramCache,
+    ) -> LoadAndExecuteSanitizedTransactionsOutput {
+        self.load_and_execute_sanitized_transactions_with_program_caches_internal(
+            callbacks,
+            sanitized_txs,
+            check_results,
+            environment,
+            config,
+            program_cache_for_tx_batch,
+            false,
+            Some(simulation_program_cache),
+        )
+    }
+
+    fn load_and_execute_sanitized_transactions_with_program_caches_internal<
+        CB: TransactionProcessingCallback + InvokeContextCallback,
+    >(
+        &self,
+        callbacks: &CB,
+        sanitized_txs: &[impl SVMTransaction],
+        check_results: Vec<TransactionCheckResult>,
+        environment: &TransactionProcessingEnvironment,
+        config: &TransactionProcessingConfig,
+        program_cache_for_tx_batch: &mut ProgramCacheForTxBatch,
+        replenish_program_cache: bool,
+        mut simulation_program_cache: Option<&mut SimulationProgramCache>,
+    ) -> LoadAndExecuteSanitizedTransactionsOutput {
         // If `check_results` does not have the same length as `sanitized_txs`,
         // transactions could be truncated as a result of `.iter().zip()` in
         // many of the below methods.
@@ -644,6 +701,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
                                 program_cache_for_tx_batch,
                                 &mut execute_timings,
                                 true, // increment_usage_counter
+                                simulation_program_cache.as_deref_mut(),
                             );
                         }
                     });
@@ -1151,6 +1209,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         program_cache_for_tx_batch: &mut ProgramCacheForTxBatch,
         execute_timings: &mut ExecuteTimings,
         increment_usage_counter: bool,
+        mut simulation_program_cache: Option<&mut SimulationProgramCache>,
     ) {
         {
             let global_program_cache = self.global_program_cache.read().unwrap();
@@ -1169,13 +1228,25 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             if program_cache_for_tx_batch.find(&key).is_some() {
                 continue;
             }
-            if let Some(loaded_program) = load_program_with_pubkey(
-                account_loader,
-                program_runtime_environments_for_execution,
-                &key,
-                self.slot,
-                execute_timings,
-            ) {
+            let loaded_program = if let Some(cache) = simulation_program_cache.as_deref_mut() {
+                load_program_with_pubkey_for_simulation(
+                    account_loader,
+                    program_runtime_environments_for_execution,
+                    &key,
+                    self.slot,
+                    execute_timings,
+                    cache,
+                )
+            } else {
+                load_program_with_pubkey(
+                    account_loader,
+                    program_runtime_environments_for_execution,
+                    &key,
+                    self.slot,
+                    execute_timings,
+                )
+            };
+            if let Some(loaded_program) = loaded_program {
                 program_cache_for_tx_batch.replenish(key, loaded_program);
             }
         }
@@ -1239,7 +1310,9 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             relax_post_exec_min_balance_check,
         );
 
-        let log_collector = if config.recording_config.enable_log_recording {
+        let log_collector = if config.recording_config.enable_failure_provenance_recording {
+            Some(LogCollector::new_ref_for_failure_provenance())
+        } else if config.recording_config.enable_log_recording {
             match config.log_messages_bytes_limit {
                 None => Some(LogCollector::new_ref()),
                 Some(log_messages_bytes_limit) => Some(LogCollector::new_ref_with_limit(Some(

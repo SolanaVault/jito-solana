@@ -1,3 +1,4 @@
+pub use crate::geyser_plugin_manager::BuiltinGeyserPluginFactory;
 use {
     crate::{
         accounts_update_notifier::AccountsUpdateNotifierImpl,
@@ -75,6 +76,7 @@ impl GeyserPluginService {
             confirmed_bank_receiver,
             geyser_plugin_always_enabled,
             geyser_plugin_config_files,
+            &[],
             None,
         )
     }
@@ -83,6 +85,7 @@ impl GeyserPluginService {
         confirmed_bank_receiver: Receiver<SlotNotification>,
         geyser_plugin_always_enabled: bool,
         geyser_plugin_config_files: &[PathBuf],
+        builtin_plugin_factories: &[BuiltinGeyserPluginFactory],
         rpc_to_plugin_manager_receiver_and_exit: Option<(
             Receiver<GeyserPluginManagerRequest>,
             Arc<AtomicBool>,
@@ -90,6 +93,14 @@ impl GeyserPluginService {
     ) -> Result<Self, GeyserPluginServiceError> {
         info!("Starting GeyserPluginService from config files: {geyser_plugin_config_files:?}");
         let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginHost::default())));
+
+        // Construct built-ins before loading dynamic plugins so duplicate
+        // dynamic names are rejected against the built-in namespace.
+        for factory in builtin_plugin_factories {
+            geyser_plugin_manager::load_builtin_plugin(&plugin_manager, factory).map_err(
+                |error| GeyserPluginServiceError::FailedToLoadBuiltinPlugin(error.message),
+            )?;
+        }
 
         for geyser_plugin_config_file in geyser_plugin_config_files {
             Self::load_plugin(&plugin_manager, geyser_plugin_config_file)?;
@@ -111,7 +122,12 @@ impl GeyserPluginService {
         let entry_or_block_footer_notifications_enabled =
             plugin_manager.load().entry_notifications_enabled()
                 || plugin_manager.load().block_footer_notifications_enabled()
+                || plugin_manager
+                    .load()
+                    .plugins()
+                    .any(|plugin| plugin.entry_update_parent_notifications_enabled())
                 || geyser_plugin_always_enabled;
+        let has_plugins = plugin_manager.load().plugins().next().is_some();
 
         let accounts_update_notifier: Option<AccountsUpdateNotifier> =
             if account_data_notifications_enabled {
@@ -149,11 +165,14 @@ impl GeyserPluginService {
                 None
             };
 
+        // Always create slot status observers when plugins are loaded.
+        // Slot updates are fundamental and all plugins may need them.
         let (slot_status_observer, block_metadata_notifier, slot_status_notifier): (
             Option<SlotStatusObserver>,
             Option<BlockMetadataNotifierArc>,
             Option<SlotStatusNotifier>,
-        ) = if account_data_notifications_enabled
+        ) = if has_plugins
+            || account_data_notifications_enabled
             || transaction_notifications_enabled
             || deshred_transaction_notifications_enabled
             || entry_or_block_footer_notifications_enabled
@@ -197,8 +216,23 @@ impl GeyserPluginService {
         plugin_manager: &ArcSwap<GeyserPluginHost>,
         geyser_plugin_config_file: &Path,
     ) -> Result<(), GeyserPluginServiceError> {
-        geyser_plugin_manager::load_plugin(plugin_manager, geyser_plugin_config_file)
-            .map_err(|e| GeyserPluginServiceError::FailedToLoadPlugin(e.into()))?;
+        info!(
+            "GeyserPluginService: loading plugin config {}",
+            geyser_plugin_config_file.display()
+        );
+        geyser_plugin_manager::load_plugin(plugin_manager, geyser_plugin_config_file).map_err(
+            |e| {
+                error!(
+                    "GeyserPluginService: failed to load plugin config {}: {e:?}",
+                    geyser_plugin_config_file.display()
+                );
+                GeyserPluginServiceError::FailedToLoadPlugin(e.into())
+            },
+        )?;
+        info!(
+            "GeyserPluginService: successfully loaded plugin config {}",
+            geyser_plugin_config_file.display()
+        );
         Ok(())
     }
 
@@ -332,6 +366,165 @@ impl GeyserPluginService {
 pub enum GeyserPluginServiceError {
     #[error("Failed to load a geyser plugin")]
     FailedToLoadPlugin(#[from] Box<dyn std::error::Error>),
+
+    #[error("Failed to load a built-in geyser plugin: {0}")]
+    FailedToLoadBuiltinPlugin(String),
+}
+
+#[cfg(test)]
+mod builtin_tests {
+    use {
+        super::GeyserPluginService,
+        crate::geyser_plugin_manager::BuiltinGeyserPluginFactory,
+        agave_geyser_plugin_interface::geyser_plugin_interface::{
+            GeyserPlugin, ReplicaBlockInfoVersions, SlotStatus,
+        },
+        crossbeam_channel::unbounded,
+        solana_runtime::bank::KeyedRewardsAndNumPartitions,
+        std::sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+    };
+
+    #[derive(Debug)]
+    struct RecordingBuiltinPlugin {
+        slot: Arc<AtomicU64>,
+        block: Arc<AtomicU64>,
+        unloads: Arc<AtomicUsize>,
+    }
+
+    impl GeyserPlugin for RecordingBuiltinPlugin {
+        fn name(&self) -> &'static str {
+            "recording-builtin"
+        }
+
+        fn update_slot_status(
+            &self,
+            slot: u64,
+            _parent: Option<u64>,
+            _status: &SlotStatus,
+        ) -> agave_geyser_plugin_interface::geyser_plugin_interface::Result<()> {
+            self.slot.store(slot, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn notify_block_metadata(
+            &self,
+            block_info: ReplicaBlockInfoVersions,
+        ) -> agave_geyser_plugin_interface::geyser_plugin_interface::Result<()> {
+            let ReplicaBlockInfoVersions::V0_0_5(block_info) = block_info;
+            self.block.store(block_info.slot, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn on_unload(&mut self) {
+            self.unloads.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn account_data_notifications_enabled(&self) -> bool {
+            false
+        }
+
+        fn account_data_snapshot_notifications_enabled(&self) -> bool {
+            false
+        }
+
+        fn transaction_notifications_enabled(&self) -> bool {
+            false
+        }
+
+        fn entry_notifications_enabled(&self) -> bool {
+            false
+        }
+
+        fn deshred_transaction_notifications_enabled(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn test_builtin_dispatch_and_shutdown() {
+        let slot = Arc::new(AtomicU64::new(0));
+        let block = Arc::new(AtomicU64::new(0));
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory: BuiltinGeyserPluginFactory = {
+            let slot = slot.clone();
+            let block = block.clone();
+            let unloads = unloads.clone();
+            let factory_calls = factory_calls.clone();
+            Arc::new(move || {
+                factory_calls.fetch_add(1, Ordering::Relaxed);
+                Box::new(RecordingBuiltinPlugin {
+                    slot: slot.clone(),
+                    block: block.clone(),
+                    unloads: unloads.clone(),
+                })
+            })
+        };
+
+        let (confirmed_bank_sender, confirmed_bank_receiver) = unbounded();
+        let service = GeyserPluginService::new_with_receiver(
+            confirmed_bank_receiver,
+            false,
+            &[],
+            &[factory],
+            None,
+        )
+        .unwrap();
+        assert_eq!(factory_calls.load(Ordering::Relaxed), 1);
+
+        // A built-in receives bank lifecycle/parent replacement delivery without
+        // opting into entry payloads or unrelated expensive notifications.
+        assert!(service.get_slot_status_notifier().is_some());
+        assert!(service.get_block_metadata_notifier().is_some());
+        assert!(service.get_accounts_update_notifier().is_none());
+        assert!(service.get_transaction_notifier().is_none());
+        assert!(service.get_entry_notifier().is_some());
+        assert!(service.get_deshred_transaction_notifier().is_none());
+
+        service
+            .get_slot_status_notifier()
+            .unwrap()
+            .read()
+            .unwrap()
+            .notify_slot_processed(42, Some(41), solana_runtime::bank::BankId::new(7));
+        assert_eq!(slot.load(Ordering::Relaxed), 42);
+
+        let rewards = KeyedRewardsAndNumPartitions {
+            keyed_rewards: vec![],
+            num_partitions: None,
+        };
+        service
+            .get_block_metadata_notifier()
+            .unwrap()
+            .notify_block_metadata(
+                41,
+                "parent",
+                42,
+                solana_runtime::bank::BankId::new(7),
+                "block",
+                &rewards,
+                None,
+                None,
+                0,
+                0,
+            );
+        assert_eq!(block.load(Ordering::Relaxed), 42);
+
+        // Keeping the manager handle is supported; unlike retaining a loaded
+        // plugin Arc, it does not prevent the old manager snapshot unwrapping.
+        let manager_handle = service.plugin_manager_handle();
+        assert_eq!(
+            crate::geyser_plugin_manager::list_plugins(&manager_handle.load()).unwrap(),
+            vec!["recording-builtin"]
+        );
+
+        drop(confirmed_bank_sender);
+        service.join().unwrap();
+        assert_eq!(unloads.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[cfg(test)]
@@ -371,6 +564,7 @@ mod tests {
             slot_receiver,
             true,
             &[PathBuf::from(TESTPLUGIN_CONFIG)],
+            &[],
             Some((receiver, Arc::clone(&exit))),
         )
         .unwrap();

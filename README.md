@@ -6,6 +6,16 @@
 
 [![Build status](https://badge.buildkite.com/3a7c88c0f777e1a0fddacc190823565271ae4c251ef78d83a8.svg)](https://buildkite.com/jito/jito-solana)
 
+# SolanaVault validator
+
+This branch builds on [Jito v4.5.1](https://github.com/jito-foundation/jito-solana/releases/tag/v4.5.1-jito).
+It includes the optional [Vault IPC service](vault-mev/README.md).
+
+```sh
+git submodule update --init --recursive
+cargo build --locked --release -p agave-validator --bin agave-validator --features agave-unstable-api
+```
+
 # About
 
 This repository contains Jito's fork of the Solana validator.

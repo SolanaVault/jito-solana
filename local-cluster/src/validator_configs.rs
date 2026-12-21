@@ -14,6 +14,7 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
         account_paths: config.account_paths.clone(),
         rpc_config: config.rpc_config.clone(),
         on_start_geyser_plugin_config_files: config.on_start_geyser_plugin_config_files.clone(),
+        builtin_geyser_plugin_factories: config.builtin_geyser_plugin_factories.clone(),
         geyser_plugin_always_enabled: config.geyser_plugin_always_enabled,
         rpc_addrs: config.rpc_addrs,
         pubsub_config: config.pubsub_config.clone(),
@@ -90,6 +91,8 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
         tip_manager_config: config.tip_manager_config.clone(),
         bam_url: config.bam_url.clone(),
         disable_multicast_shred_check: config.disable_multicast_shred_check,
+        track_transaction_indexes_for_vault_mev: config.track_transaction_indexes_for_vault_mev,
+        vault_mev_priority_fee_keypair: config.vault_mev_priority_fee_keypair.clone(),
     }
 }
 

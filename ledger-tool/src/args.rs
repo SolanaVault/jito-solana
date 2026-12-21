@@ -380,6 +380,7 @@ pub fn get_accounts_db_config(
     AccountsDbConfig {
         index: Some(accounts_index_config),
         account_indexes: None,
+        vault_program_accounts: Vec::new(),
         bank_hash_details_dir: ledger_tool_ledger_path,
         shrink_ratio: AccountShrinkThreshold::default(),
         read_cache_limit_bytes: None,

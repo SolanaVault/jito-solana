@@ -184,6 +184,7 @@ pub(crate) fn new_config(
     Ok(AccountsDbConfig {
         index: Some(accounts_index_config),
         account_indexes: Some(account_indexes),
+        vault_program_accounts: Vec::new(),
         bank_hash_details_dir: ledger_path.to_path_buf(),
         shrink_ratio,
         read_cache_limit_bytes,

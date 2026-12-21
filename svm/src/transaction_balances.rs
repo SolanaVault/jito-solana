@@ -42,6 +42,14 @@ pub struct BalanceCollector {
 }
 
 impl BalanceCollector {
+    /// Combine the balance histories of consecutive executions in ledger order.
+    pub fn append(&mut self, other: Self) {
+        self.native_pre.extend(other.native_pre);
+        self.native_post.extend(other.native_post);
+        self.token_pre.extend(other.token_pre);
+        self.token_post.extend(other.token_post);
+    }
+
     // we always provide one vec for every transaction, even if the vecs are empty
     pub(crate) fn new_with_transaction_count(transaction_count: usize) -> Self {
         Self {

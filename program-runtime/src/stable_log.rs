@@ -10,6 +10,14 @@ use {
     std::{cell::RefCell, rc::Rc},
 };
 
+fn failure_provenance_only(log_collector: &Option<Rc<RefCell<LogCollector>>>) -> bool {
+    log_collector.as_ref().is_some_and(|collector| {
+        collector
+            .try_borrow()
+            .is_ok_and(|collector| collector.is_failure_provenance_only())
+    })
+}
+
 /// Log a program invoke.
 ///
 /// The general form is:
@@ -40,6 +48,11 @@ pub fn program_invoke(
 ///
 /// That is, any program-generated output is guaranteed to be prefixed by "Program log: "
 pub fn program_log(log_collector: &Option<Rc<RefCell<LogCollector>>>, message: &str) {
+    if failure_provenance_only(log_collector)
+        && !solana_svm_log_collector::is_failure_marker(message)
+    {
+        return;
+    }
     ic_logger_msg!(log_collector, "Program log: {}", message);
 }
 
@@ -53,6 +66,9 @@ pub fn program_log(log_collector: &Option<Rc<RefCell<LogCollector>>>, message: &
 ///
 /// That is, any program-generated output is guaranteed to be prefixed by "Program data: "
 pub fn program_data(log_collector: &Option<Rc<RefCell<LogCollector>>>, data: &[&[u8]]) {
+    if failure_provenance_only(log_collector) {
+        return;
+    }
     ic_logger_msg!(
         log_collector,
         "Program data: {}",
@@ -75,6 +91,9 @@ pub fn program_return(
     program_id: &Pubkey,
     data: &[u8],
 ) {
+    if failure_provenance_only(log_collector) {
+        return;
+    }
     ic_logger_msg!(
         log_collector,
         "Program return: {} {}",

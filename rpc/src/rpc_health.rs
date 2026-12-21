@@ -49,6 +49,18 @@ impl RpcHealth {
             .map(|cert| cert.block().slot)
     }
 
+    // Bulk Vault reads only need the replay distance, without health-check
+    // logging or a lock on the optimistically confirmed bank on each poll.
+    pub(crate) fn replay_behind(&self, working_slot: Slot) -> bool {
+        // The general RPC health threshold defaults to 128 slots. Slow bulk
+        // reads much sooner, once replay trails finalization by more than
+        // one leader window. Honor a tighter operator threshold.
+        let window = solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64;
+        self.highest_finalized_slot().is_some_and(|finalized| {
+            finalized.saturating_sub(working_slot) > self.health_check_slot_distance.min(window)
+        })
+    }
+
     pub fn check(&self) -> RpcHealthStatus {
         #[cfg(test)]
         {
@@ -152,6 +164,7 @@ pub mod tests {
         // optimistically confirmed yet
         override_health_check.store(false, Ordering::Relaxed);
         assert_eq!(health.check(), RpcHealthStatus::Unknown);
+        assert!(!health.replay_behind(0));
 
         // Votor's highest finalized slot determines the cluster tip.
         *highest_finalized.write().unwrap() =
@@ -166,6 +179,12 @@ pub mod tests {
                 &bank0,
             ));
         assert_eq!(health.check(), RpcHealthStatus::Behind { num_slots: 30 });
+        assert!(health.replay_behind(19));
+        assert!(health.replay_behind(20));
+        let window = solana_leader_schedule::NUM_CONSECUTIVE_LEADER_SLOTS.get() as u64;
+        assert!(health.replay_behind(30 - window - 1));
+        assert!(!health.replay_behind(30 - window));
+        assert!(!health.replay_behind(31));
 
         let bank20 = Arc::new(Bank::new_from_parent(bank0, SlotLeader::default(), 20));
         optimistically_confirmed_bank.write().unwrap().bank = bank20.clone();

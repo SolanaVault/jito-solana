@@ -113,10 +113,13 @@ use {
     },
     solana_accounts_db::{
         account_locks::{
-            DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits, validate_account_locks,
+            AccountLocks, DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits,
+            validate_account_locks,
         },
         account_storage_entry::AccountStorageEntry,
-        accounts::{AccountAddressFilter, Accounts},
+        accounts::{
+            AccountAddressFilter, AccountLockConflict, Accounts, TransactionAccountLocksIterator,
+        },
         accounts_db::{AccountsDb, AccountsDbConfig},
         accounts_hash::AccountsLtHash,
         accounts_index::IndexKey,
@@ -177,6 +180,7 @@ use {
     solana_svm::{
         account_loader::LoadedTransaction,
         account_overrides::AccountOverrides,
+        program_loader::SimulationProgramCache,
         rent_calculator::RENT_EXEMPT_RENT_EPOCH,
         transaction_balances::{BalanceCollector, SvmTokenInfo},
         transaction_commit_result::{CommittedTransaction, TransactionCommitResult},
@@ -204,7 +208,7 @@ use {
     solana_sysvar_id::SysvarId,
     solana_transaction::{
         Transaction, TransactionVerificationMode,
-        sanitized::{MessageHash, SanitizedTransaction},
+        sanitized::{MessageHash, SanitizedTransaction, TransactionAccountLocks},
         versioned::VersionedTransaction,
     },
     solana_transaction_context::{
@@ -397,6 +401,112 @@ pub struct TransactionSimulationResult {
     pub post_balances: Option<Vec<u64>>,
     pub pre_token_balances: Option<Vec<SvmTokenInfo>>,
     pub post_token_balances: Option<Vec<SvmTokenInfo>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SimulationFailureProvenance {
+    pub instruction_index: Option<u32>,
+    pub custom_error: Option<u32>,
+    pub failed_program_id: Option<Pubkey>,
+    pub profit_guard_program_id: Option<Pubkey>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LeanSimulationTimings {
+    pub account_snapshot_us: u64,
+    pub prepare_batch_us: u64,
+    pub check_us: u64,
+    pub validate_fees_us: u64,
+    pub load_us: u64,
+    pub execute_us: u64,
+    pub filter_executable_us: u64,
+    pub program_cache_us: u64,
+    pub collect_balances_us: u64,
+    pub collect_logs_us: u64,
+    pub process_message_us: u64,
+    pub result_us: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeanTransactionSimulationResult {
+    pub result: Result<()>,
+    pub units_consumed: u64,
+    pub loaded_accounts_data_size: u32,
+    pub fee: Option<u64>,
+    pub failure_provenance: Option<SimulationFailureProvenance>,
+    pub timings: LeanSimulationTimings,
+}
+
+fn simulation_failure_provenance(
+    result: &Result<()>,
+    logs: &[String],
+) -> Option<SimulationFailureProvenance> {
+    let Err(error) = result else {
+        return None;
+    };
+    let (instruction_index, custom_error) = match error {
+        TransactionError::InstructionError(index, instruction_error) => (
+            Some(u32::from(*index)),
+            match instruction_error {
+                solana_instruction_error::InstructionError::Custom(code) => Some(*code),
+                _ => None,
+            },
+        ),
+        _ => (None, None),
+    };
+
+    let mut stack = Vec::<Pubkey>::new();
+    let mut failed_program_id = None;
+    let mut profit_guard_program_id = None;
+    for log in logs {
+        if let Some(invoke) = log
+            .strip_prefix("Program ")
+            .and_then(|line| line.split_once(" invoke ["))
+        {
+            let (program, depth) = invoke;
+            if let (Ok(program), Some(depth)) = (
+                program.parse::<Pubkey>(),
+                depth
+                    .strip_suffix(']')
+                    .and_then(|depth| depth.parse::<usize>().ok()),
+            ) {
+                stack.truncate(depth.saturating_sub(1));
+                stack.push(program);
+            }
+            continue;
+        }
+        if log
+            .strip_prefix("Program log: ")
+            .is_some_and(solana_svm_log_collector::is_failure_marker)
+        {
+            profit_guard_program_id = stack.last().copied();
+            continue;
+        }
+        let Some((program, outcome)) = log
+            .strip_prefix("Program ")
+            .and_then(|line| line.split_once(' '))
+        else {
+            continue;
+        };
+        let Ok(program) = program.parse::<Pubkey>() else {
+            continue;
+        };
+        if outcome.starts_with("failed: ") && failed_program_id.is_none() {
+            failed_program_id = Some(program);
+        }
+        if (outcome == "success" || outcome.starts_with("failed: "))
+            && stack.last() == Some(&program)
+        {
+            stack.pop();
+        }
+    }
+
+    Some(SimulationFailureProvenance {
+        instruction_index,
+        custom_error,
+        failed_program_id,
+        profit_guard_program_id,
+    })
 }
 
 impl TransactionSimulationResult {
@@ -3991,6 +4101,66 @@ impl Bank {
         )
     }
 
+    pub fn get_account_lock_conflicts(
+        &self,
+        tx_account_locks: &TransactionAccountLocks,
+    ) -> Vec<AccountLockConflict> {
+        self.rc
+            .accounts
+            .get_account_lock_conflicts(tx_account_locks)
+    }
+
+    /// Prepare a locked transaction batch from a list of sanitized transactions, and their cost
+    /// limited packing status, where transactions will be locked sequentially until the first failure
+    pub fn prepare_sequential_sanitized_batch_with_results<'a, 'b, Tx: TransactionWithMeta>(
+        &'a self,
+        transactions: &'b [Tx],
+    ) -> TransactionBatch<'a, 'b, Tx> {
+        // this lock_results could be: Ok, AccountInUse, AccountLoadedTwice, or TooManyAccountLocks
+        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
+        let lock_results = self
+            .rc
+            .accounts
+            .lock_accounts_sequential_with_results(transactions, tx_account_lock_limits);
+        TransactionBatch::new(lock_results, self, OwnedOrBorrowed::Borrowed(transactions))
+    }
+
+    /// Prepare a locked transaction batch from a list of sanitized transactions for simulation.
+    /// This grabs as many sequential account locks that it can without a RW conflict. However,
+    /// it uses a temporary version of AccountLocks and not the Bank's account locks, so one can
+    /// use this during simulation on an unfrozen Bank without worrying about impacting the RW
+    /// lock usage in replay
+    pub fn prepare_sequential_sanitized_batch_with_results_for_simulation<
+        'a,
+        'b,
+        Tx: TransactionWithMeta,
+    >(
+        &'a self,
+        transactions: &'b [Tx],
+    ) -> TransactionBatch<'a, 'b, Tx> {
+        let tx_account_lock_limits = self.get_transaction_account_lock_limits();
+        let tx_account_locks_results: Vec<Result<_>> = transactions
+            .iter()
+            .map(|tx| {
+                validate_account_locks(
+                    tx.account_keys(),
+                    tx_account_lock_limits.for_version(tx.version())?,
+                )
+                .map(|_| TransactionAccountLocksIterator::new(tx))
+            })
+            .collect();
+
+        let mut account_locks = AccountLocks::default();
+        let lock_results =
+            Accounts::lock_accounts_sequential(&mut account_locks, tx_account_locks_results);
+        let mut batch =
+            TransactionBatch::new(lock_results, self, OwnedOrBorrowed::Borrowed(transactions));
+        // this is required to ensure that accounts aren't unlocked accidentally, which can be problematic during replay.
+        // more specifically, during process_entries, if the lock counts are accidentally decremented,
+        // one might end up replaying a block incorrectly
+        batch.set_needs_unlock(false);
+        batch
+    }
     /// Prepare a transaction batch from a single transaction without locking accounts
     pub fn prepare_unlocked_batch_from_single_tx<'a, Tx: TransactionWithMeta>(
         &'a self,
@@ -4102,6 +4272,7 @@ impl Bank {
                     enable_log_recording: true,
                     enable_return_data_recording: true,
                     enable_transaction_balance_recording: true,
+                    enable_failure_provenance_recording: false,
                 },
                 drop_on_failure: false,
                 all_or_nothing: false,
@@ -4316,6 +4487,51 @@ impl Bank {
         processing_config: TransactionProcessingConfig,
         program_cache_for_tx_batch: Option<&mut ProgramCacheForTxBatch>,
     ) -> LoadAndExecuteTransactionsOutput {
+        self.load_and_execute_transactions_with_program_cache_internal(
+            batch,
+            max_age,
+            timings,
+            error_counters,
+            processing_config,
+            program_cache_for_tx_batch,
+            None,
+        )
+    }
+
+    pub fn load_and_execute_transactions_with_simulation_program_cache(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        max_age: usize,
+        timings: &mut ExecuteTimings,
+        error_counters: &mut TransactionErrorMetrics,
+        processing_config: TransactionProcessingConfig,
+        program_cache_for_tx_batch: &mut ProgramCacheForTxBatch,
+        simulation_program_cache: &mut SimulationProgramCache,
+    ) -> LoadAndExecuteTransactionsOutput {
+        let Some(_execution_guard) = self.try_enter_transaction_execution() else {
+            return Self::cancelled_load_and_execute_tx_batch(batch);
+        };
+        self.load_and_execute_transactions_with_program_cache_internal(
+            batch,
+            max_age,
+            timings,
+            error_counters,
+            processing_config,
+            Some(program_cache_for_tx_batch),
+            Some(simulation_program_cache),
+        )
+    }
+
+    fn load_and_execute_transactions_with_program_cache_internal(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        max_age: usize,
+        timings: &mut ExecuteTimings,
+        error_counters: &mut TransactionErrorMetrics,
+        processing_config: TransactionProcessingConfig,
+        program_cache_for_tx_batch: Option<&mut ProgramCacheForTxBatch>,
+        simulation_program_cache: Option<&mut SimulationProgramCache>,
+    ) -> LoadAndExecuteTransactionsOutput {
         let sanitized_txs = batch.sanitized_transactions();
 
         let (check_results, check_us) = measure_us!(self.check_transactions_before_execution(
@@ -4352,9 +4568,20 @@ impl Bank {
             rent: self.rent_collector.rent.clone(),
         };
 
-        let sanitized_output = if let Some(program_cache_for_tx_batch) = program_cache_for_tx_batch
-        {
-            self.transaction_processor
+        let sanitized_output = match (program_cache_for_tx_batch, simulation_program_cache) {
+            (Some(program_cache_for_tx_batch), Some(simulation_program_cache)) => self
+                .transaction_processor
+                .load_and_execute_sanitized_transactions_with_simulation_program_cache(
+                    self,
+                    sanitized_txs,
+                    check_results,
+                    &processing_environment,
+                    &processing_config,
+                    program_cache_for_tx_batch,
+                    simulation_program_cache,
+                ),
+            (Some(program_cache_for_tx_batch), None) => self
+                .transaction_processor
                 .load_and_execute_sanitized_transactions_with_program_cache(
                     self,
                     sanitized_txs,
@@ -4363,16 +4590,17 @@ impl Bank {
                     &processing_config,
                     program_cache_for_tx_batch,
                     false,
-                )
-        } else {
-            self.transaction_processor
+                ),
+            (None, None) => self
+                .transaction_processor
                 .load_and_execute_sanitized_transactions(
                     self,
                     sanitized_txs,
                     check_results,
                     &processing_environment,
                     &processing_config,
-                )
+                ),
+            (None, Some(_)) => unreachable!("simulation cache requires a transaction batch cache"),
         };
 
         // Accumulate the errors returned by the batch processor.
@@ -4963,6 +5191,7 @@ impl Bank {
                 enable_log_recording: true,
                 enable_return_data_recording: true,
                 enable_transaction_balance_recording: false,
+                enable_failure_provenance_recording: false,
             },
             &mut ExecuteTimings::default(),
             Some(1000 * 1000),
@@ -6233,6 +6462,13 @@ impl Bank {
 
     pub fn read_cost_tracker(&self) -> LockResult<RwLockReadGuard<'_, CostTracker>> {
         self.cost_tracker.read()
+    }
+
+    /// Advisory scheduler probes must yield to admissions/refunds rather than block on them.
+    pub fn try_read_cost_tracker(
+        &self,
+    ) -> std::sync::TryLockResult<RwLockReadGuard<'_, CostTracker>> {
+        self.cost_tracker.try_read()
     }
 
     pub fn write_cost_tracker(&self) -> LockResult<RwLockWriteGuard<'_, CostTracker>> {

@@ -12,7 +12,7 @@
 use {
     crate::{
         transaction_meta::{CachedTransactionMeta, TransactionConfiguration, TransactionMeta},
-        transaction_with_meta::implicit_read_locks,
+        transaction_with_meta::{cached_programdata_address, implicit_read_locks},
     },
     agave_feature_set::FeatureSet,
     agave_transaction_view::resolved_transaction_view::ResolvedTransactionView,
@@ -56,6 +56,21 @@ impl<T: SVMMessage> RuntimeTransaction<T> {
     /// Add ProgramData read locks after resolving all transaction account keys.
     pub fn load_implicit_read_locks(&mut self) {
         self.implicit_read_locks = implicit_read_locks(self.transaction.account_keys()).collect();
+    }
+
+    /// Extend a lock-holding transaction to cover a program used by a later
+    /// transaction in the same batch. Explicit locks take precedence.
+    pub fn add_programdata_read_lock(&mut self, program: &Pubkey) {
+        let address = cached_programdata_address(program);
+        if !self.implicit_read_locks.contains(&address)
+            && !self
+                .transaction
+                .account_keys()
+                .iter()
+                .any(|key| *key == address)
+        {
+            self.implicit_read_locks.push(address);
+        }
     }
 }
 

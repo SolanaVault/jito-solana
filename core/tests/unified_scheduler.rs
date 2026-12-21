@@ -156,8 +156,9 @@ fn test_scheduler_waited_by_drop_bank_service() {
             root,
             &bank_forks,
             &mut progress,
-            None, // snapshot_controller
-            None,
+            None,  // snapshot_controller
+            None,  // highest_super_majority_root
+            &None, // slot_status_notifier
             &mut true,
             &mut Vec::new(),
             &drop_bank_sender1,

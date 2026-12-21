@@ -110,6 +110,9 @@ pub struct CostTracker {
     block_cost: SharedBlockCost,
     transaction_count: Saturating<u64>,
     allocated_accounts_data_size: SharedAllocatedAccountsDataSize,
+    /// Changes when execution refunds capacity or a reservation is released.
+    /// Schedulers can wait for refunds without retrying on every new admission.
+    refund_generation: Arc<AtomicU64>,
     /// The number of transactions that have had their estimated cost added to
     /// the tracker, but are still waiting for an update with actual usage or
     /// removal if the transaction does not end up getting committed.
@@ -134,6 +137,7 @@ impl CostTracker {
             block_cost: SharedBlockCost::new(0),
             transaction_count: Saturating(0),
             allocated_accounts_data_size: SharedAllocatedAccountsDataSize::new(0),
+            refund_generation: Arc::new(AtomicU64::new(0)),
             in_flight_transaction_count: Saturating(0),
         }
     }
@@ -149,14 +153,19 @@ impl CostTracker {
             block_cost,
             transaction_count,
             allocated_accounts_data_size,
+            refund_generation,
             in_flight_transaction_count,
         } = self;
+        let released_capacity = block_cost.load() != 0 || allocated_accounts_data_size.load() != 0;
         *current_limits = limits;
         cost_by_writable_accounts.clear();
         block_cost.store(0);
         *transaction_count = Saturating(0);
         allocated_accounts_data_size.store(0);
         *in_flight_transaction_count = Saturating(0);
+        if released_capacity {
+            refund_generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Shrinks writable-account map capacity without removing tracked accounts.
@@ -177,6 +186,17 @@ impl CostTracker {
     /// Get the cost tracker limits.
     pub fn get_limits(&self) -> CostTrackerLimits {
         self.limits
+    }
+
+    pub fn shared_refund_generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.refund_generation)
+    }
+
+    pub fn account_cost(&self, account: &Pubkey) -> u64 {
+        self.cost_by_writable_accounts
+            .get(account)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Get the overall account limit.
@@ -315,6 +335,7 @@ impl CostTracker {
             }
             std::cmp::Ordering::Less => {
                 self.sub_cost(writable_accounts, old_cost_component - new_cost_component);
+                self.refund_generation.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -364,6 +385,7 @@ impl CostTracker {
                 .saturating_sub(allocated_data_size),
         );
         self.transaction_count -= 1;
+        self.refund_generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn block_cost(&self) -> u64 {
@@ -549,6 +571,29 @@ mod tests {
         Pubkey::new_unique()
     }
 
+    #[test]
+    fn refund_generation_changes_only_when_capacity_is_released() {
+        let mut tracker = CostTracker::default();
+        let key = Pubkey::new_unique();
+        let generation = tracker.shared_refund_generation();
+        let cost = test_cost(1000);
+        tracker.try_add(&cost, std::iter::once(&key)).unwrap();
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+        assert_eq!(tracker.account_cost(&key), 1000);
+        tracker.update_cost(100, 100, std::iter::once(&key));
+        tracker.update_cost(100, 200, std::iter::once(&key));
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+        tracker.update_cost(200, 100, std::iter::once(&key));
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert_eq!(tracker.account_cost(&key), 1000);
+        tracker.remove(&cost, std::iter::once(&key));
+        assert_eq!(generation.load(Ordering::Acquire), 2);
+        assert_eq!(tracker.account_cost(&key), 0);
+        let child = tracker.new_from_parent_limits();
+        assert_eq!(child.shared_refund_generation().load(Ordering::Acquire), 0);
+        assert!(!Arc::ptr_eq(&generation, &child.shared_refund_generation()));
+    }
+
     fn vote_cost() -> u64 {
         1 + 2 + solana_vote_program::vote_processor::DEFAULT_COMPUTE_UNITS + 8
     }
@@ -596,9 +641,13 @@ mod tests {
         let capacity = tracker.cost_by_writable_accounts.capacity();
         let block_cost = tracker.shared_block_cost();
         let allocated_data = tracker.shared_allocated_accounts_data_size();
+        let generation = tracker.shared_refund_generation();
 
         tracker.reset(limits);
 
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        tracker.reset(limits);
+        assert_eq!(generation.load(Ordering::Acquire), 1);
         assert_eq!(tracker.get_limits(), limits);
         assert!(tracker.cost_by_writable_accounts.is_empty());
         assert_eq!(tracker.cost_by_writable_accounts.capacity(), capacity);

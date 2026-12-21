@@ -245,8 +245,6 @@ dependencies = [
 [[package]]
 name = "agave-geyser-plugin-interface"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a91c20a2247c7c7597bf38599b3a2d99292218ced923487c390357b37059722f"
 dependencies = [
  "log",
  "solana-bls-signatures",
@@ -1048,6 +1046,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "atomic-time"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9622f5c6fb50377516c70f65159e70b25465409760c6bd6d4e581318bf704e83"
+dependencies = [
+ "once_cell",
+ "portable-atomic",
 ]
 
 [[package]]
@@ -6581,6 +6589,8 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "arrayvec",
+ "async-trait",
+ "atomic-time",
  "bincode",
  "bitvec",
  "borsh",
@@ -6608,6 +6618,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_bytes",
+ "serde_json",
  "shaq",
  "signal-hook",
  "slab",
@@ -6619,6 +6630,7 @@ dependencies = [
  "solana-client",
  "solana-clock",
  "solana-cluster-type",
+ "solana-compute-budget",
  "solana-compute-budget-interface",
  "solana-connection-cache",
  "solana-cost-model",
@@ -6670,6 +6682,7 @@ dependencies = [
  "solana-slot-history",
  "solana-streamer",
  "solana-svm",
+ "solana-svm-log-collector",
  "solana-svm-timings",
  "solana-svm-transaction",
  "solana-system-interface",
@@ -8304,6 +8317,7 @@ dependencies = [
  "solana-stake-interface",
  "solana-svm",
  "solana-svm-callback",
+ "solana-svm-log-collector",
  "solana-svm-timings",
  "solana-svm-transaction",
  "solana-syscalls",
@@ -9344,6 +9358,7 @@ dependencies = [
  "scopeguard",
  "solana-clock",
  "solana-cost-model",
+ "solana-ledger",
  "solana-metrics",
  "solana-pubkey 4.4.0",
  "solana-runtime",

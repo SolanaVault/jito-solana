@@ -168,6 +168,33 @@ use {
     wincode::{SchemaRead, SchemaWrite},
 };
 
+#[test]
+fn test_simulation_failure_provenance_tracks_active_program() {
+    let parent = Pubkey::new_unique();
+    let child = Pubkey::new_unique();
+    let logs = vec![
+        format!("Program {parent} invoke [1]"),
+        format!("Program {child} invoke [2]"),
+        "Program log: PROFIT_GUARD_FAILURE child-forgery".to_string(),
+        format!("Program {child} success"),
+        "Program log: PROFIT_GUARD_FAILURE parent".to_string(),
+        format!("Program {parent} failed: custom program error: 0x1770"),
+    ];
+    let result = Err(TransactionError::InstructionError(
+        3,
+        solana_instruction_error::InstructionError::Custom(6000),
+    ));
+    assert_eq!(
+        simulation_failure_provenance(&result, &logs),
+        Some(SimulationFailureProvenance {
+            instruction_index: Some(3),
+            custom_error: Some(6000),
+            failed_program_id: Some(parent),
+            profit_guard_program_id: Some(parent),
+        })
+    );
+}
+
 fn create_genesis_config_no_tx_fee_no_rent(lamports: u64) -> (GenesisConfig, Keypair) {
     // genesis_util creates config with no tx fee and no rent
     let genesis_config_info = solana_runtime::genesis_utils::create_genesis_config(lamports);
@@ -4985,6 +5012,7 @@ fn test_pre_post_transaction_balances() {
             enable_log_recording: false,
             enable_return_data_recording: false,
             enable_transaction_balance_recording: true,
+            enable_failure_provenance_recording: false,
         },
         &mut ExecuteTimings::default(),
         None,
@@ -9056,6 +9084,7 @@ fn test_tx_log_order() {
                 enable_log_recording: true,
                 enable_return_data_recording: false,
                 enable_transaction_balance_recording: false,
+                enable_failure_provenance_recording: false,
             },
             &mut ExecuteTimings::default(),
             None,
@@ -9170,6 +9199,7 @@ fn test_tx_return_data() {
                     enable_log_recording: false,
                     enable_return_data_recording: true,
                     enable_transaction_balance_recording: false,
+                    enable_failure_provenance_recording: false,
                 },
                 &mut ExecuteTimings::default(),
                 None,

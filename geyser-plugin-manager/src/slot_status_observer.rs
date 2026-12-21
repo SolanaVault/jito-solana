@@ -124,6 +124,8 @@ mod tests {
         fn notify_completed(&self, _: Slot) {}
         fn notify_created_bank(&self, _: Slot, _: Slot, _: BankId) {}
         fn notify_dead_bank(&self, _: Slot, _: Slot, _: BankId, _: String) {}
+        fn notify_slots_pruned_predicted(&self, _: &[(Slot, Option<Slot>)]) {}
+        fn notify_slots_pruned_confirmed(&self, _: &[(Slot, Option<Slot>)]) {}
     }
 
     fn recording_notifier() -> (SlotStatusNotifier, Receiver<Status>) {

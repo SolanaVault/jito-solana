@@ -872,6 +872,17 @@ impl PohRecorder {
         self.working_bank.is_some()
     }
 
+    /// Returns the current working bank, if any. This is non-`None` only when
+    /// the node is actively producing a block as leader.
+    pub fn leader_working_bank(&self) -> Option<Arc<Bank>> {
+        self.shared_leader_state.load().working_bank().cloned()
+    }
+
+    /// Expose the leader schedule cache.
+    pub fn leader_schedule_cache(&self) -> Arc<LeaderScheduleCache> {
+        self.leader_schedule_cache.clone()
+    }
+
     pub fn tick_height(&self) -> u64 {
         self.shared_leader_state.load().tick_height()
     }

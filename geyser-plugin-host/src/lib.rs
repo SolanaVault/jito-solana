@@ -9,6 +9,22 @@
 //! across the library boundary and requires compatible builds of the host and plugins.
 //! It does not provide a stable ABI.
 //!
+//! The host can release plugin instances allocated with `std::alloc::System`.
+//! A library using a custom allocator must export a matching destructor alongside
+//! `_create_plugin`. This example uses the same Rust ABI as the constructor.
+//!
+//! ```
+//! use agave_geyser_plugin_interface::geyser_plugin_interface::GeyserPlugin;
+//!
+//! /// # Safety
+//! /// The pointer must be the unique result of this library's `_create_plugin`.
+//! #[unsafe(no_mangle)]
+//! pub unsafe fn _agave_destroy_plugin(plugin: *mut dyn GeyserPlugin) {
+//!     // SAFETY: The constructor transferred ownership with Box::into_raw.
+//!     unsafe { drop(Box::from_raw(plugin)) }
+//! }
+//! ```
+//!
 //! Converting validator-internal types into the `Replica*` types this dispatches
 //! is the job of the adapters in `solana-geyser-plugin-manager`, which stay on
 //! the validator side.
@@ -18,10 +34,12 @@ use {
     libloading::{Library, Symbol},
     log::*,
     std::{
+        alloc::{GlobalAlloc, Layout, System},
         fs::File,
         io::Read,
         ops::{Deref, DerefMut},
         path::{Path, PathBuf},
+        ptr::{self, NonNull},
         sync::Arc,
         thread,
         time::Duration,
@@ -30,6 +48,49 @@ use {
 
 // How long to sleep between Arc::try_unwrap attempts
 const ARC_TRY_UNWRAP_ATTEMPT_SLEEP_DURATION: Duration = Duration::from_millis(5);
+
+type PluginDestructor = unsafe fn(*mut dyn GeyserPlugin);
+
+// A cdylib's default allocator is System, even when the validator uses jemalloc.
+// The vtable drops the concrete value in the plugin, but wrapping the pointer in
+// a host Box would return the outer allocation to the validator's allocator.
+unsafe fn destroy_system_plugin(plugin: *mut dyn GeyserPlugin) {
+    // SAFETY: The loader requires a live, uniquely owned System allocation when
+    // the library supplies no destructor. Read the layout before dropping it.
+    unsafe {
+        let layout = Layout::for_value(&*plugin);
+        ptr::drop_in_place(plugin);
+        if layout.size() != 0 {
+            System.dealloc(plugin.cast(), layout);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Plugin {
+    Host(Box<dyn GeyserPlugin>),
+    External(ExternalPlugin),
+}
+
+// The owning LoadedGeyserPlugin keeps the library alive through this field's
+// destructor, including on rejected loads and when on_load returns an error.
+#[derive(Debug)]
+struct ExternalPlugin {
+    ptr: NonNull<dyn GeyserPlugin>,
+    destroy: PluginDestructor,
+}
+
+// SAFETY: The pointer has one owner and is only borrowed through that owner.
+// GeyserPlugin requires Send + Sync and the destructor is a function pointer.
+unsafe impl Send for ExternalPlugin {}
+unsafe impl Sync for ExternalPlugin {}
+
+impl Drop for ExternalPlugin {
+    fn drop(&mut self) {
+        // SAFETY: The loader pairs this unique pointer with its matching destructor.
+        unsafe { (self.destroy)(self.ptr.as_ptr()) }
+    }
+}
 
 /// A plugin whose library stays loaded for the lifetime of the plugin.
 ///
@@ -49,7 +110,7 @@ const ARC_TRY_UNWRAP_ATTEMPT_SLEEP_DURATION: Duration = Duration::from_millis(5)
 #[derive(Debug)]
 pub struct LoadedGeyserPlugin {
     name: String,
-    plugin: Box<dyn GeyserPlugin>,
+    plugin: Plugin,
     // NOTE: While we do not access the library, the plugin we have loaded most
     // certainly does. To ensure we don't SIGSEGV we must declare the library
     // after the plugin so the plugin is dropped first.
@@ -58,8 +119,7 @@ pub struct LoadedGeyserPlugin {
     // any code before returning from Drop. This means if the Geyser plugins
     // spawn threads that access the Library, those threads must be `join`ed
     // before the Geyser plugin returns from on_unload / Drop.
-    #[allow(dead_code)]
-    library: Library,
+    library: Option<Library>,
 }
 
 impl LoadedGeyserPlugin {
@@ -67,6 +127,8 @@ impl LoadedGeyserPlugin {
     ///
     /// # Safety
     ///
+    /// The box must belong to the host allocator. Use [`load_plugin_from_config`]
+    /// for pointers returned by a shared library's constructor.
     /// `library` must keep all code and static data used by `plugin` alive. The plugin
     /// must be compatible with this host's Rust toolchain and interface types. It must
     /// stop all background work that uses the library before its destructor returns,
@@ -84,9 +146,26 @@ impl LoadedGeyserPlugin {
     ) -> Self {
         Self {
             name: name.unwrap_or_else(|| plugin.name().to_owned()),
-            plugin,
-            library,
+            plugin: Plugin::Host(plugin),
+            library: Some(library),
         }
+    }
+
+    /// Loads a plugin compiled into this executable.
+    pub fn new_builtin(plugin: Box<dyn GeyserPlugin>) -> Self {
+        Self {
+            name: plugin.name().to_owned(),
+            plugin: Plugin::Host(plugin),
+            library: None,
+        }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.library.is_none()
+    }
+
+    pub fn entry_update_parent_notifications_enabled(&self) -> bool {
+        self.is_builtin() || self.entry_notifications_enabled()
     }
 
     pub fn name(&self) -> &str {
@@ -98,7 +177,11 @@ impl Deref for LoadedGeyserPlugin {
     type Target = dyn GeyserPlugin;
 
     fn deref(&self) -> &Self::Target {
-        self.plugin.as_ref()
+        match &self.plugin {
+            Plugin::Host(plugin) => plugin.as_ref(),
+            // SAFETY: The instance and its library outlive this shared borrow.
+            Plugin::External(plugin) => unsafe { plugin.ptr.as_ref() },
+        }
     }
 }
 
@@ -106,7 +189,11 @@ impl Deref for LoadedGeyserPlugin {
 // drop the library while the plugin is still alive.
 impl DerefMut for LoadedGeyserPlugin {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.plugin.as_mut()
+        match &mut self.plugin {
+            Plugin::Host(plugin) => plugin.as_mut(),
+            // SAFETY: The mutable borrow of the owner guarantees exclusive access.
+            Plugin::External(plugin) => unsafe { plugin.ptr.as_mut() },
+        }
     }
 }
 
@@ -237,7 +324,7 @@ impl GeyserPluginHost {
             match Arc::try_unwrap(plugin_ref) {
                 Ok(mut current_plugin) => {
                     let name = current_plugin.name().to_string();
-                    current_plugin.plugin.on_unload();
+                    current_plugin.on_unload();
                     info!("Unloaded plugin {name} at idx {idx}");
                     return;
                 }
@@ -286,7 +373,11 @@ pub enum GeyserPluginHostError {
 /// does not guarantee ABI compatibility across builds.
 ///
 /// The constructor must return a non-null pointer from `Box::into_raw`, transferring
-/// ownership of a valid plugin to the host exactly once. The library must keep its
+/// ownership of a valid plugin to the host exactly once. The outer allocation must
+/// use `std::alloc::System` unless the library exports the Rust function
+/// `unsafe fn _agave_destroy_plugin(*mut dyn GeyserPlugin)`. When present, this
+/// function must drop and free the instance returned by `_create_plugin` exactly
+/// once, even if `on_load` was never called. The library must keep its
 /// code and static data available until the plugin is dropped, and the plugin must
 /// satisfy the lifetime and shutdown requirements of [`LoadedGeyserPlugin::new`].
 pub unsafe fn load_plugin_from_config(
@@ -337,18 +428,36 @@ pub unsafe fn load_plugin_from_config(
         .ok_or(GeyserPluginHostError::InvalidPluginPath)?;
 
     // SAFETY: The caller guarantees compatible library code and a valid, owned plugin pointer.
-    let (plugin, lib) = unsafe {
-        let lib = Library::new(libpath)
-            .map_err(|e| GeyserPluginHostError::PluginLoadError(e.to_string()))?;
+    let lib = unsafe {
+        info!(
+            "Opening Geyser plugin library {} from config {config_file}",
+            libpath.display()
+        );
+        Library::new(&libpath).map_err(|e| GeyserPluginHostError::PluginLoadError(e.to_string()))?
+    };
+    // SAFETY: The caller guarantees the plugin ABI and allocator contract above.
+    let plugin = unsafe {
         let constructor: Symbol<PluginConstructor> = lib
             .get(b"_create_plugin")
             .map_err(|e| GeyserPluginHostError::PluginLoadError(e.to_string()))?;
-        let plugin_raw = constructor();
-        (Box::from_raw(plugin_raw), lib)
+        let destroy = lib
+            .get::<PluginDestructor>(b"_agave_destroy_plugin")
+            .map(|symbol| *symbol)
+            .unwrap_or(destroy_system_plugin);
+        info!("Invoking _create_plugin from {}", libpath.display());
+        let ptr = NonNull::new(constructor()).ok_or_else(|| {
+            GeyserPluginHostError::PluginLoadError("_create_plugin returned null".into())
+        })?;
+        ExternalPlugin { ptr, destroy }
     };
+    // SAFETY: The instance is live and uniquely owned, and lib is still in scope.
+    let name = plugin_name.unwrap_or_else(|| unsafe { plugin.ptr.as_ref() }.name().to_owned());
     Ok((
-        // SAFETY: The caller guarantees the plugin lifetime contract; retain its library here.
-        unsafe { LoadedGeyserPlugin::new(lib, plugin, plugin_name) },
+        LoadedGeyserPlugin {
+            name,
+            plugin: Plugin::External(plugin),
+            library: Some(lib),
+        },
         config_file,
     ))
 }
@@ -356,6 +465,52 @@ pub unsafe fn load_plugin_from_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_instance_uses_its_destructor_even_before_on_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe fn destroy(ptr: *mut dyn GeyserPlugin) {
+            // SAFETY: This test creates the instance with the matching Box below.
+            unsafe { drop(Box::from_raw(ptr)) }
+            DESTROYED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let plugin: Box<dyn GeyserPlugin> = Box::new(TestPlugin {
+            name: "unloaded",
+            kinds: Kinds::default(),
+        });
+        drop(ExternalPlugin {
+            ptr: NonNull::new(Box::into_raw(plugin)).unwrap(),
+            destroy,
+        });
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn zero_sized_plugin_runs_drop_without_freeing_storage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct Empty;
+        impl GeyserPlugin for Empty {
+            fn name(&self) -> &'static str {
+                "empty"
+            }
+        }
+        impl Drop for Empty {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let plugin: Box<dyn GeyserPlugin> = Box::new(Empty);
+        // SAFETY: This zero-sized instance owns no allocation.
+        unsafe { destroy_system_plugin(Box::into_raw(plugin)) };
+        assert_eq!(DROPPED.load(Ordering::Relaxed), 1);
+    }
 
     /// One flag per notification kind the manager fans in.
     #[derive(Debug, Default, Clone, Copy)]

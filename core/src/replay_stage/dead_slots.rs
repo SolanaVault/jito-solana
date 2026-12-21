@@ -297,6 +297,36 @@ pub(super) fn mark_hard_dead_slot(
         &dead_slot_context.notifications,
     );
 
+    // A hard-dead slot that is not a duplicate (nor the descendant of one) can
+    // never be replayed successfully, so let slot-status observers know it is
+    // effectively pruned.
+    if let Some(slot_status_notifier) = dead_slot_context
+        .notifications
+        .slot_status_notifier
+        .as_ref()
+    {
+        let is_duplicate_or_descendant_of_duplicate = dead_slot_context
+            .duplicate
+            .tbft_structs
+            .as_ref()
+            .map(|t| {
+                t.duplicate_slots_tracker.contains(&slot)
+                    || bank
+                        .proper_ancestors_set()
+                        .iter()
+                        .any(|ancestor| t.duplicate_slots_tracker.contains(ancestor))
+            })
+            .unwrap_or(false);
+        if !is_duplicate_or_descendant_of_duplicate {
+            let parent_slot = bank.parent_slot();
+            info!("pruned predicted (irreversible dead) slot={slot} parent={parent_slot}");
+            slot_status_notifier
+                .read()
+                .unwrap()
+                .notify_slots_pruned_predicted(&[(slot, Some(parent_slot))]);
+        }
+    }
+
     if let Some(TowerBFTStructures {
         heaviest_subtree_fork_choice,
         duplicate_slots_tracker,

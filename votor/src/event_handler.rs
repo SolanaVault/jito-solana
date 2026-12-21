@@ -1141,6 +1141,7 @@ mod tests {
                 &self.leader_schedule_cache,
                 &self.bank_forks,
                 None,
+                &None,
                 &self.my_pubkey,
                 |_| {},
             );

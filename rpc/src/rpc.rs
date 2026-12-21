@@ -142,6 +142,7 @@ mod transaction {
 
 pub mod account_resolver;
 mod bundles;
+mod vault_program_accounts;
 
 type RpcCustomResult<T> = std::result::Result<T, RpcCustomError>;
 
@@ -195,8 +196,18 @@ fn is_finalized(
         && (blockstore.is_root(slot) || bank.status_cache_ancestors().contains(&slot))
 }
 
+/// Public startup facts only. Never store a keypair, key path or raw configuration here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VaultMevStatus {
+    pub protocol_version: u16,
+    pub priority_fee_wallet: Option<Pubkey>,
+    pub settlement_program: Pubkey,
+    pub index_config: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonRpcConfig {
+    pub vault_mev_status: Option<VaultMevStatus>,
     pub enable_rpc_transaction_history: bool,
     pub enable_extended_tx_metadata_storage: bool,
     pub faucet_addr: Option<SocketAddr>,
@@ -220,6 +231,7 @@ pub struct JsonRpcConfig {
 impl Default for JsonRpcConfig {
     fn default() -> Self {
         Self {
+            vault_mev_status: None,
             enable_rpc_transaction_history: Default::default(),
             enable_extended_tx_metadata_storage: Default::default(),
             faucet_addr: Option::default(),
@@ -3680,10 +3692,41 @@ pub mod rpc_accounts {
 // the future.
 pub mod rpc_accounts_scan {
     use super::*;
+    /// Only answer about the caller's expected profiles. Do not enumerate
+    /// configured authorities or expose account lists through this check.
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct VaultRuleCheck {
+        pub program: String,
+        pub data_size: Option<u64>,
+        #[serde(default)]
+        pub memcmp: Vec<(usize, Vec<u8>)>,
+        pub data_slice: Option<(usize, usize)>,
+        pub partition_pubkey_offset: Option<usize>,
+    }
+
     #[allow(deprecated)]
     #[rpc]
     pub trait AccountsScan {
         type Metadata;
+
+        #[rpc(meta, name = "getVaultMevStatus")]
+        fn get_vault_mev_status(&self, meta: Self::Metadata) -> Result<serde_json::Value>;
+
+        #[rpc(meta, name = "getVaultMevProgramAccountsStatus")]
+        fn get_vault_mev_program_accounts_status(
+            &self,
+            meta: Self::Metadata,
+            expected: Vec<VaultRuleCheck>,
+        ) -> Result<serde_json::Value>;
+
+        #[rpc(meta, name = "getVaultMevProgramAccounts")]
+        fn get_vault_mev_program_accounts(
+            &self,
+            meta: Self::Metadata,
+            program_id_str: String,
+            config: Option<RpcProgramAccountsConfig>,
+        ) -> BoxFuture<Result<OptionalContext<Vec<RpcKeyedAccount>>>>;
 
         #[deprecated(since = "4.5.0")]
         #[rpc(meta, name = "getProgramAccounts")]
@@ -3747,6 +3790,97 @@ pub mod rpc_accounts_scan {
     pub struct AccountsScanImpl;
     impl AccountsScan for AccountsScanImpl {
         type Metadata = JsonRpcRequestProcessor;
+
+        fn get_vault_mev_status(&self, meta: Self::Metadata) -> Result<serde_json::Value> {
+            let Some(status) = &meta.config.vault_mev_status else {
+                return Ok(serde_json::json!({"enabled": false}));
+            };
+            Ok(serde_json::json!({
+                "enabled": true,
+                "protocolVersion": status.protocol_version,
+                "priorityFeeWallet": status.priority_fee_wallet.map(|key| key.to_string()),
+                "settlementProgram": status.settlement_program.to_string(),
+                "indexConfig": status.index_config,
+            }))
+        }
+
+        fn get_vault_mev_program_accounts_status(
+            &self,
+            meta: Self::Metadata,
+            expected: Vec<VaultRuleCheck>,
+        ) -> Result<serde_json::Value> {
+            if expected.len() > 128 {
+                return Err(Error::invalid_params("Too many Vault rules"));
+            }
+            let bank = meta.bank_forks.read().unwrap().sharable_banks().working();
+            let db = &bank.accounts().accounts_db;
+            let mut covered = Vec::with_capacity(expected.len());
+            for check in expected {
+                let program = verify_pubkey(&check.program)?;
+                covered.push(db.has_vault_program_rule(&program, |rule| {
+                    rule.data_size == check.data_size
+                        && rule.partition_pubkey_offset == check.partition_pubkey_offset
+                        && rule
+                            .data_slice
+                            .is_none_or(|slice| Some(slice) == check.data_slice)
+                        && rule.memcmp.len() == check.memcmp.len()
+                        && rule.memcmp.iter().all(|m| check.memcmp.contains(m))
+                        && check.memcmp.iter().all(|m| rule.memcmp.contains(m))
+                }));
+            }
+            // Sample every configured list, including inactive client features
+            // and incomplete lists. Never walk candidates or mint partitions.
+            let index = db.vault_program_index_status().map(|status| {
+                let remaining = status.budget_bytes.saturating_sub(status.used_bytes);
+                let rules: Vec<_> = status.rules.iter().enumerate().map(|(id, row)| {
+                    let rule = row.rule;
+                    serde_json::json!({
+                        "id": id,
+                        "program": rule.program.to_string(),
+                        "dataSize": rule.data_size,
+                        "memcmpOffsets": rule.memcmp.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                        "dataSlice": rule.data_slice,
+                        "partitionPubkeyOffset": rule.partition_pubkey_offset,
+                        "protected": rule.protected,
+                        "restoredKeys": row.restored_keys,
+                        "addedKeys": row.added_keys,
+                        "totalKeys": row.restored_keys + row.added_keys,
+                        "estimatedBytes": row.estimated_bytes,
+                        "complete": row.complete,
+                    })
+                }).collect();
+                serde_json::json!({
+                    "instance": status.instance,
+                    "budgetBytes": status.budget_bytes,
+                    "usedBytes": status.used_bytes,
+                    "reserveBytes": status.reserve_bytes,
+                    "remainingBytes": remaining,
+                    "bulkRemainingBytes": remaining.saturating_sub(status.reserve_bytes),
+                    "rules": rules,
+                })
+            });
+            Ok(serde_json::json!({
+                "covered": covered,
+                "index": index,
+                "transactionHistory": meta.config.enable_rpc_transaction_history,
+            }))
+        }
+
+        fn get_vault_mev_program_accounts(
+            &self,
+            meta: Self::Metadata,
+            program_id_str: String,
+            config: Option<RpcProgramAccountsConfig>,
+        ) -> BoxFuture<Result<OptionalContext<Vec<RpcKeyedAccount>>>> {
+            async move {
+                meta.get_vault_mev_program_accounts(
+                    verify_pubkey(&program_id_str)?,
+                    config.unwrap_or_default(),
+                )
+                .await
+            }
+            .boxed()
+        }
 
         fn get_program_accounts(
             &self,
@@ -5243,10 +5377,21 @@ pub mod tests {
             config: JsonRpcConfig,
             genesis_config_info: GenesisConfigInfo,
         ) -> Self {
+            Self::with_vault_rules(config, genesis_config_info, Vec::new())
+        }
+
+        fn with_vault_rules(
+            config: JsonRpcConfig,
+            genesis_config_info: GenesisConfigInfo,
+            vault_program_accounts: Vec<
+                solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule,
+            >,
+        ) -> Self {
             let (bank_forks, mint_keypair, leader_vote_keypair) =
                 new_bank_forks_with_config_and_genesis(
                     BankTestConfig {
                         accounts_db_config: AccountsDbConfig {
+                            vault_program_accounts,
                             account_indexes: Some(config.account_indexes.clone()),
                             ..ACCOUNTS_DB_CONFIG_FOR_TESTING
                         },
@@ -6939,6 +7084,628 @@ pub mod tests {
             result.value, expected,
             "should use data slice if parsing fails"
         );
+    }
+
+    /// Compare a synthetic set of client queries with native scans on the same frozen bank.
+    #[test]
+    #[ignore = "requires a JSON array of synthetic queries in VAULT_TEST_QUERIES"]
+    fn vault_program_accounts_client_query_parity() {
+        use solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule;
+        let path = std::env::var("VAULT_TEST_QUERIES").unwrap();
+        let checks: Vec<rpc_accounts_scan::VaultRuleCheck> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(!checks.is_empty());
+        let rules: Vec<_> = checks
+            .iter()
+            .map(|check| VaultProgramRule {
+                program: check.program.parse().unwrap(),
+                data_size: check.data_size,
+                memcmp: check.memcmp.clone(),
+                partition_pubkey_offset: check.partition_pubkey_offset,
+                data_slice: check.data_slice,
+                protected: false,
+            })
+            .collect();
+        let rpc = RpcHandler::with_vault_rules(
+            JsonRpcConfig::default(),
+            create_genesis_config(TEST_MINT_LAMPORTS),
+            rules.clone(),
+        );
+        let bank = rpc.working_bank();
+        let mint = Pubkey::new_unique();
+        let mut queries = Vec::new();
+        for rule in &rules {
+            let token = rule.program == spl_generic_token::token::id()
+                || rule.program == spl_generic_token::token_2022::id();
+            let size = rule.data_size.unwrap_or(if token { 165 } else { 256 }) as usize;
+            let mut data = vec![0u8; size];
+            let mut filters = Vec::new();
+            if token {
+                data[108] = 1;
+                filters.push(json!("tokenAccountState"));
+            }
+            if let Some(len) = rule.data_size {
+                filters.push(json!({"dataSize":len}));
+            }
+            let mut matches = rule.memcmp.clone();
+            if let Some(at) = rule.partition_pubkey_offset {
+                matches.push((at, mint.to_bytes().to_vec()));
+            }
+            for (offset, bytes) in matches {
+                data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                filters.push(json!({"memcmp":{"offset":offset,"bytes":bytes}}));
+            }
+            let key = Pubkey::new_unique();
+            bank.store_account(
+                &key,
+                &AccountSharedData::from(solana_account::Account {
+                    owner: rule.program,
+                    lamports: 1_000_000_000,
+                    data,
+                    ..Default::default()
+                }),
+            );
+            let mut cfg = json!({"encoding":"base64","withContext":true,"filters":filters});
+            if let Some((offset, length)) = rule.data_slice {
+                cfg["dataSlice"] = json!({"offset":offset,"length":length});
+            }
+            queries.push((key, rule.program, cfg));
+        }
+        bank.freeze();
+        let status: serde_json::Value = parse_success_result(rpc.handle_request_sync(
+            create_test_request("getVaultMevProgramAccountsStatus", Some(json!([checks]))),
+        ));
+        assert_eq!(status["covered"], json!(vec![true; checks.len()]));
+        if let Ok(path) = std::env::var("VAULT_TEST_STATUS") {
+            std::fs::write(path, serde_json::to_vec(&status).unwrap()).unwrap();
+        }
+        let index = &status["index"];
+        let rows = index["rules"].as_array().unwrap();
+        assert_eq!(rows.len(), checks.len());
+        assert_eq!(index["budgetBytes"], 1u64 << 30);
+        assert_eq!(index["reserveBytes"], 16u64 << 20);
+        let mut bytes = 0;
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["complete"], true);
+            assert_eq!(row["id"], i);
+            assert_eq!(row["restoredKeys"], 0);
+            assert_eq!(row["totalKeys"], row["addedKeys"]);
+            assert!(row["addedKeys"].as_u64().unwrap() >= 1);
+            bytes += row["estimatedBytes"].as_u64().unwrap();
+        }
+        assert_eq!(index["usedBytes"], bytes);
+        assert_eq!(index["remainingBytes"], (1u64 << 30) - bytes);
+        assert_eq!(index["bulkRemainingBytes"], (1008u64 << 20) - bytes);
+        for (key, program, cfg) in queries {
+            let call = |method| -> serde_json::Value {
+                parse_success_result(rpc.handle_request_sync(create_test_request(
+                    method,
+                    Some(json!([program.to_string(), cfg])),
+                )))
+            };
+            let expected = call("getProgramAccounts");
+            assert!(
+                expected["value"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["pubkey"] == key.to_string()),
+                "{program} {cfg}"
+            );
+            assert_eq!(
+                call("getVaultMevProgramAccounts"),
+                expected,
+                "{program} {cfg}"
+            );
+        }
+        println!("Same-bank Vault parity for {} client queries", checks.len());
+    }
+
+    #[test]
+    fn vault_mev_status_reports_only_loaded_public_settings() {
+        let signer = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        for enabled in [false, true] {
+            let rpc = RpcHandler::with_vault_rules(
+                JsonRpcConfig {
+                    vault_mev_status: enabled.then_some(VaultMevStatus {
+                        protocol_version: 11,
+                        priority_fee_wallet: Some(signer),
+                        settlement_program: program,
+                        index_config: "arber_program_index",
+                    }),
+                    ..JsonRpcConfig::default()
+                },
+                create_genesis_config(TEST_MINT_LAMPORTS),
+                vec![],
+            );
+            let value: serde_json::Value = parse_success_result(
+                rpc.handle_request_sync(create_test_request("getVaultMevStatus", None)),
+            );
+            if enabled {
+                assert_eq!(
+                    value,
+                    json!({
+                        "enabled": true,
+                        "protocolVersion": 11,
+                        "priorityFeeWallet": signer.to_string(),
+                        "settlementProgram": program.to_string(),
+                        "indexConfig": "arber_program_index",
+                    })
+                );
+            } else {
+                assert_eq!(value, json!({"enabled": false}));
+            }
+        }
+    }
+
+    #[test]
+    fn vault_program_accounts_partition_and_readiness() {
+        use solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule;
+        let owner = Pubkey::new_unique();
+        let mint = Pubkey::from_str("So11111111111111111111111111111111111111112").unwrap();
+        let other = Pubkey::new_unique();
+        let rpc = RpcHandler::with_vault_rules(
+            JsonRpcConfig::default(),
+            create_genesis_config(TEST_MINT_LAMPORTS),
+            vec![VaultProgramRule {
+                program: owner,
+                data_size: None,
+                memcmp: vec![(0, vec![7])],
+                protected: false,
+                partition_pubkey_offset: Some(75),
+                data_slice: None,
+            }],
+        );
+        let bank = rpc.working_bank();
+        let store = |key: Pubkey, quote: Pubkey| {
+            let mut data = vec![7u8; 75];
+            data.extend_from_slice(quote.as_ref());
+            bank.store_account(
+                &key,
+                &AccountSharedData::from(solana_account::Account {
+                    lamports: 1_000_000,
+                    owner,
+                    data,
+                    ..Default::default()
+                }),
+            );
+        };
+        let moved = Pubkey::new_unique();
+        store(moved, mint);
+        store(moved, other);
+        store(Pubkey::new_unique(), mint);
+        bank.freeze();
+        let status: serde_json::Value =
+            parse_success_result(rpc.handle_request_sync(create_test_request(
+                "getVaultMevProgramAccountsStatus",
+                Some(json!([[
+                    {"program":owner.to_string(), "memcmp":[[0,[7]]], "partition_pubkey_offset":75},
+                    {"program":owner.to_string(), "memcmp":[[0,[7]]]},
+                    {"program":owner.to_string(), "memcmp":[[0,[8]]], "partition_pubkey_offset":75}
+                ]])),
+            )));
+        assert_eq!(status["covered"], json!([true, false, false]));
+        // Counters cover the whole partitioned rule, including mints
+        // outside a particular request, once per configured rule.
+        let rows = status["index"]["rules"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["partitionPubkeyOffset"], 75);
+        assert_eq!(rows[0]["totalKeys"], 3);
+        let call = |method, bytes: Vec<u8>| {
+            rpc.handle_request_sync(create_test_request(
+                method,
+                Some(json!([owner.to_string(), {
+                    "encoding":"base64", "withContext":true,
+                    "filters":[{"memcmp":{"offset":0,"bytes":[7]}},
+                               {"memcmp":{"offset":75,"bytes":bytes}}]
+                }])),
+            ))
+        };
+        for quote in [mint, other, Pubkey::new_unique()] {
+            let expected: serde_json::Value =
+                parse_success_result(call("getProgramAccounts", quote.to_bytes().to_vec()));
+            let actual: serde_json::Value = parse_success_result(call(
+                "getVaultMevProgramAccounts",
+                quote.to_bytes().to_vec(),
+            ));
+            assert_eq!(actual, expected);
+        }
+        parse_failure_response(call("getVaultMevProgramAccounts", vec![7; 31]));
+    }
+
+    #[test]
+    fn vault_program_accounts_token_owner_matches_native() {
+        use solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule;
+        let owner = Pubkey::new_unique();
+        let programs = [
+            spl_generic_token::token::id(),
+            spl_generic_token::token_2022::id(),
+        ];
+        let rpc = RpcHandler::with_vault_rules(
+            JsonRpcConfig::default(),
+            create_genesis_config(TEST_MINT_LAMPORTS),
+            programs
+                .into_iter()
+                .map(|program| VaultProgramRule {
+                    program,
+                    data_size: None,
+                    memcmp: vec![(32, owner.to_bytes().to_vec())],
+                    protected: false,
+                    partition_pubkey_offset: None,
+                    data_slice: None,
+                })
+                .collect(),
+        );
+        let bank = rpc.working_bank();
+        for program in programs {
+            for len in [82, 165, 190] {
+                let mut data = vec![0u8; len];
+                data[32..64].copy_from_slice(owner.as_ref());
+                if len >= 165 {
+                    data[108] = 1;
+                }
+                if len > 165 {
+                    data[165] = 2;
+                }
+                bank.store_account(
+                    &Pubkey::new_unique(),
+                    &AccountSharedData::from(solana_account::Account {
+                        lamports: 1_000_000,
+                        owner: program,
+                        data,
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+        bank.freeze();
+        for program in programs {
+            let expected: serde_json::Value =
+                parse_success_result(rpc.handle_request_sync(create_test_request(
+                    "getTokenAccountsByOwner",
+                    Some(json!([owner.to_string(), {"programId":program.to_string()},
+                    {"encoding":"base64","dataSlice":{"offset":0,"length":0}}])),
+                )));
+            let actual: serde_json::Value = parse_success_result(rpc.handle_request_sync(create_test_request(
+                "getVaultMevProgramAccounts", Some(json!([program.to_string(), {
+                    "encoding":"base64","withContext":true, "dataSlice":{"offset":0,"length":0},
+                    "filters":["tokenAccountState",{"memcmp":{"offset":32,"bytes":owner.to_bytes()}}]
+                }])))));
+            assert!(!expected["value"].as_array().unwrap().is_empty());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn vault_program_accounts_matches_gpa_at_same_bank() {
+        use solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule;
+        let owner = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let rpc = RpcHandler::with_vault_rules(
+            JsonRpcConfig::default(),
+            create_genesis_config(TEST_MINT_LAMPORTS),
+            vec![VaultProgramRule {
+                program: owner,
+                data_size: Some(4),
+                memcmp: vec![(1, vec![1])],
+                protected: false,
+                partition_pubkey_offset: None,
+                data_slice: None,
+            }],
+        );
+        let bank = rpc.working_bank();
+        let store = |key: &Pubkey, program, data: &[u8]| {
+            bank.store_account(
+                key,
+                &AccountSharedData::from(solana_account::Account {
+                    lamports: 1_000_000,
+                    owner: program,
+                    data: data.to_vec(),
+                    ..Default::default()
+                }),
+            );
+        };
+        let first = Pubkey::new_unique();
+        store(&first, owner, &[8, 0, 1, 2]);
+        store(&first, owner, &[8, 1, 1, 2]);
+        store(&Pubkey::new_unique(), owner, &[7, 1, 3, 4]);
+        store(&Pubkey::new_unique(), owner, &[7, 1, 3]);
+        let paid = Pubkey::new_unique();
+        store(&paid, owner, &[8, 1, 3, 4]);
+        store(&paid, owner, &[8, 0, 3, 4]);
+        let changed = Pubkey::new_unique();
+        store(&changed, owner, &[7, 1, 3, 4]);
+        store(&changed, other, &[7, 1, 3, 4]);
+        bank.freeze();
+        let call = |method, config| {
+            rpc.handle_request_sync(create_test_request(
+                method,
+                Some(json!([owner.to_string(), config])),
+            ))
+        };
+        let method = "getVaultMevProgramAccounts";
+        let mut cfg = json!({
+            "encoding":"base64", "withContext":true, "commitment":"processed",
+            "filters":[{"memcmp":{"offset":1,"bytes":"2"}},{"dataSize":4}]
+        });
+        for slice in [
+            json!(null),
+            json!({"offset":2,"length":2}),
+            json!({"offset":0,"length":0}),
+        ] {
+            cfg["dataSlice"] = slice;
+            let expected: serde_json::Value =
+                parse_success_result(call("getProgramAccounts", cfg.clone()));
+            assert_eq!(expected["value"].as_array().unwrap().len(), 2);
+            let actual: serde_json::Value = parse_success_result(call(method, cfg.clone()));
+            assert_eq!(actual, expected);
+        }
+        cfg["filters"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"memcmp":{"offset":0,"bytes":[8]}}));
+        cfg["withContext"] = json!(false);
+        cfg["encoding"] = json!("base64+zstd");
+        let filtered: Vec<RpcKeyedAccount> = parse_success_result(call(method, cfg.clone()));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pubkey, first.to_string());
+        cfg["minContextSlot"] = json!(bank.slot() + 1);
+        assert_eq!(parse_failure_response(call(method, cfg)).0, -32016);
+        // Missing the debt filter would need a broader set. Never return partial data.
+        let (_, message) =
+            parse_failure_response(call(method, json!({"filters":[{"dataSize":4}]})));
+        assert!(message.contains("No complete Vault"), "{message}");
+    }
+
+    #[test]
+    fn vault_program_accounts_respects_alt_slice_and_limits() {
+        use solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule;
+        let owner = Pubkey::new_unique();
+        let mut rpc = RpcHandler::with_vault_rules(
+            JsonRpcConfig::default(),
+            create_genesis_config(TEST_MINT_LAMPORTS),
+            vec![VaultProgramRule {
+                program: owner,
+                data_size: None,
+                memcmp: vec![],
+                protected: false,
+                partition_pubkey_offset: None,
+                data_slice: Some((4, 8)),
+            }],
+        );
+        let bank = rpc.working_bank();
+        bank.store_account(
+            &Pubkey::new_unique(),
+            &AccountSharedData::new(1_000_000, 256, &owner),
+        );
+        bank.freeze();
+        let params = json!([owner.to_string(), {
+            "encoding":"base64", "dataSlice":{"offset":4,"length":8}
+        }]);
+        let req = create_test_request("getVaultMevProgramAccounts", Some(params.clone()));
+        let want: serde_json::Value = parse_success_result(
+            rpc.handle_request_sync(create_test_request("getProgramAccounts", Some(params))),
+        );
+        let got: serde_json::Value = parse_success_result(rpc.handle_request_sync(req.clone()));
+        assert_eq!(want, got);
+        assert_eq!(got[0]["account"]["space"], 256);
+        let full = create_test_request(
+            "getVaultMevProgramAccounts",
+            Some(json!([owner.to_string()])),
+        );
+        assert!(
+            parse_failure_response(rpc.handle_request_sync(full))
+                .1
+                .contains("No complete Vault")
+        );
+        rpc.meta.config.scan_results_limit_bytes = Some(128);
+        assert!(
+            parse_failure_response(rpc.handle_request_sync(req))
+                .1
+                .contains("exceeded")
+        );
+    }
+
+    // Both tests use the process-wide bulk lane. A third scan could otherwise
+    // change the admission order before the first test scan starts running.
+    static BULK_SCAN_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn vault_program_accounts_bulk_during_local_leader_and_payer_overlap() {
+        use solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule;
+        let _guard = BULK_SCAN_TEST.lock().unwrap();
+        let leader = Arc::new(Keypair::new());
+        let owner = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let all = VaultProgramRule {
+            program: owner,
+            data_size: None,
+            memcmp: vec![],
+            partition_pubkey_offset: None,
+            data_slice: Some((4, 8)),
+            protected: false,
+        };
+        let payer = VaultProgramRule {
+            memcmp: vec![(22, authority.to_bytes().to_vec())],
+            data_slice: None,
+            protected: true,
+            ..all.clone()
+        };
+        let rpc = RpcHandler::with_vault_rules(
+            JsonRpcConfig::default(),
+            create_genesis_config_with_tower_leader(
+                TEST_MINT_LAMPORTS,
+                &leader.pubkey(),
+                bootstrap_validator_stake_lamports(),
+            ),
+            vec![all, payer],
+        );
+        let bank = rpc.working_bank();
+        assert_eq!(*bank.leader_id(), leader.pubkey());
+        rpc.meta.cluster_info.set_keypair(leader);
+        let mut keys = Vec::new();
+        for n in 0..8192u64 {
+            let key = Pubkey::new_unique();
+            keys.push(key);
+            let mut data = vec![0; 56];
+            data[4..12].copy_from_slice(&n.to_le_bytes());
+            if n == 7 || n == 8100 {
+                data[22..54].copy_from_slice(authority.as_ref());
+            }
+            bank.store_account(
+                &key,
+                &AccountSharedData::from(solana_account::Account {
+                    lamports: 1_000_000_000,
+                    owner,
+                    data,
+                    ..Default::default()
+                }),
+            );
+        }
+        let call = |method, config| {
+            rpc.handle_request_sync(create_test_request(
+                method,
+                Some(json!([owner.to_string(), config])),
+            ))
+        };
+        let method = "getVaultMevProgramAccounts";
+        let payer = json!({"encoding":"base64",
+            "filters":[{"memcmp":{"offset":22,"bytes":authority.to_string()}}]});
+        assert!(
+            parse_failure_response(call(method, payer.clone()))
+                .1
+                .contains("frozen")
+        );
+        bank.freeze();
+        let owned: Vec<RpcKeyedAccount> = parse_success_result(call(method, payer));
+        assert_eq!(owned.len(), 2);
+        for n in [7, 8100] {
+            assert!(owned.iter().any(|a| a.pubkey == keys[n].to_string()));
+        }
+        let cfg = json!({"encoding":"base64", "withContext":true, "commitment":"processed",
+            "sortResults":true, "dataSlice":{"offset":4, "length":8}});
+        let expected: serde_json::Value =
+            parse_success_result(call("getProgramAccounts", cfg.clone()));
+        assert_eq!(expected["value"].as_array().unwrap().len(), keys.len());
+        let started = std::time::Instant::now();
+        let actual: serde_json::Value = parse_success_result(call(method, cfg));
+        // Persistent local leadership exhausts both the admission and
+        // pinned-root budgets. A short scan must not run through the latter.
+        assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn vault_program_accounts_bulk_scan_handoff_respects_worker_capacity() {
+        let _guard = BULK_SCAN_TEST.lock().unwrap();
+        check_bulk_scan_order(1);
+        check_bulk_scan_order(2);
+    }
+
+    fn check_bulk_scan_order(rpc_blocking_threads: usize) {
+        use solana_accounts_db::accounts_db::vault_program_accounts::VaultProgramRule;
+        let leader = Arc::new(Keypair::new());
+        let owner = Pubkey::new_unique();
+        let all = VaultProgramRule {
+            program: owner,
+            data_size: None,
+            memcmp: vec![],
+            partition_pubkey_offset: None,
+            data_slice: Some((4, 8)),
+            protected: false,
+        };
+        let marked = VaultProgramRule {
+            memcmp: vec![(0, vec![1])],
+            data_slice: None,
+            ..all.clone()
+        };
+        let rpc = RpcHandler::with_vault_rules(
+            JsonRpcConfig {
+                rpc_blocking_threads,
+                ..JsonRpcConfig::default()
+            },
+            create_genesis_config_with_tower_leader(
+                TEST_MINT_LAMPORTS,
+                &leader.pubkey(),
+                bootstrap_validator_stake_lamports(),
+            ),
+            vec![all, marked],
+        );
+        let bank = rpc.working_bank();
+        // Persistent local leadership keeps each bulk scan busy for about
+        // four seconds, well past the minimum turn.
+        rpc.meta.cluster_info.set_keypair(leader);
+        for n in 0..16_384u64 {
+            let mut data = vec![0; 16];
+            data[0] = (n % 2) as u8;
+            data[4..12].copy_from_slice(&n.to_le_bytes());
+            bank.store_account(
+                &Pubkey::new_unique(),
+                &AccountSharedData::from(solana_account::Account {
+                    lamports: 1_000_000_000,
+                    owner,
+                    data,
+                    ..Default::default()
+                }),
+            );
+        }
+        bank.freeze();
+        let call = |method, config: &serde_json::Value| -> serde_json::Value {
+            parse_success_result(rpc.handle_request_sync(create_test_request(
+                method,
+                Some(json!([owner.to_string(), config])),
+            )))
+        };
+        let large = json!({"encoding":"base64", "withContext":true, "commitment":"processed",
+            "sortResults":true, "dataSlice":{"offset":4, "length":8}});
+        // "2" is the base58 encoding of the single byte 1.
+        let small = json!({"encoding":"base64", "withContext":true, "commitment":"processed",
+            "sortResults":true, "filters":[{"memcmp":{"offset":0, "bytes":"2"}}]});
+        let expected_large = call("getProgramAccounts", &large);
+        let expected_small = call("getProgramAccounts", &small);
+        assert_eq!(expected_large["value"].as_array().unwrap().len(), 16_384);
+        assert_eq!(expected_small["value"].as_array().unwrap().len(), 8_192);
+        let scan = async |config: serde_json::Value| {
+            let req = create_test_request(
+                "getVaultMevProgramAccounts",
+                Some(json!([owner.to_string(), config])),
+            );
+            let response = rpc
+                .io
+                .handle_request(&req.to_string(), rpc.meta.clone())
+                .await
+                .unwrap();
+            let value: serde_json::Value =
+                parse_success_result(serde_json::from_str(&response).unwrap());
+            (std::time::Instant::now(), value)
+        };
+        // Dropping the RPC futures on timeout also cancels their blocking scans.
+        let ((large_done, actual_large), (small_done, actual_small)) =
+            rpc.meta.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                    tokio::join!(scan(large), async {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        scan(small).await
+                    })
+                })
+                .await
+                .expect("bulk scans must make progress even with a single blocking worker")
+            });
+        assert_eq!(small_done < large_done, rpc_blocking_threads > 1);
+        assert_eq!(actual_large, expected_large);
+        assert_eq!(actual_small, expected_small);
+    }
+
+    #[test]
+    fn vault_program_accounts_disabled_is_an_error() {
+        let rpc = RpcHandler::start();
+        rpc.working_bank().freeze();
+        let (_, message) = parse_failure_response(rpc.handle_request_sync(create_test_request(
+            "getVaultMevProgramAccounts",
+            Some(json!([Pubkey::new_unique().to_string()])),
+        )));
+        assert!(message.contains("No complete Vault"), "{message}");
     }
 
     #[test]

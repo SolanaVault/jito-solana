@@ -37,6 +37,46 @@ impl SlotStatusNotifierInterface for SlotStatusNotifierImpl {
     fn notify_dead_bank(&self, slot: Slot, parent: Slot, bank_id: BankId, error: String) {
         self.notify_bank_status(slot, Some(parent), SlotStatus::Dead(error), bank_id);
     }
+    fn notify_slots_pruned_predicted(&self, slots: &[(Slot, Option<Slot>)]) {
+        for &(slot, parent) in slots {
+            self.notify_slot_status(slot, parent, SlotStatus::PrunedPredicted);
+        }
+    }
+
+    fn notify_banks_pruned_confirmed(&self, banks: &[(Slot, Option<Slot>, BankId)]) {
+        for &(slot, parent, bank_id) in banks {
+            self.notify_bank_status(slot, parent, SlotStatus::PrunedConfirmed, bank_id);
+        }
+    }
+
+    fn notify_slots_pruned_confirmed(&self, slots: &[(Slot, Option<Slot>)]) {
+        for &(slot, parent) in slots {
+            self.notify_slot_status(slot, parent, SlotStatus::PrunedConfirmed);
+        }
+    }
+}
+
+/// `SlotStatus` variants this fork adds to the upstream geyser interface.
+///
+/// Dynamically loaded plugins are typically built against the crates.io
+/// interface, whose `SlotStatus` lacks these variants. Rust enums have no
+/// stable ABI and plugins match on them exhaustively, so passing an unknown
+/// variant across the dylib boundary is undefined behavior; in practice the
+/// plugin indexes past its jump table and segfaults the replay thread.
+fn is_fork_only_slot_status(slot_status: &SlotStatus) -> bool {
+    matches!(
+        slot_status,
+        SlotStatus::PrunedPredicted | SlotStatus::PrunedConfirmed
+    )
+}
+
+/// Only built-in plugins are compiled against this tree's interface and can
+/// safely receive the fork-only `SlotStatus` variants.
+fn should_notify(
+    plugin: &agave_geyser_plugin_host::LoadedGeyserPlugin,
+    slot_status: &SlotStatus,
+) -> bool {
+    plugin.is_builtin() || !is_fork_only_slot_status(slot_status)
 }
 
 impl SlotStatusNotifierImpl {
@@ -50,7 +90,10 @@ impl SlotStatusNotifierImpl {
             return;
         }
 
-        for plugin in plugin_manager.plugins() {
+        for plugin in plugin_manager
+            .plugins()
+            .filter(|plugin| should_notify(plugin, &slot_status))
+        {
             match plugin.update_slot_status(slot, parent, &slot_status) {
                 Err(err) => {
                     error!(
@@ -83,7 +126,10 @@ impl SlotStatusNotifierImpl {
             return;
         }
 
-        for plugin in plugin_manager.plugins() {
+        for plugin in plugin_manager
+            .plugins()
+            .filter(|plugin| should_notify(plugin, &slot_status))
+        {
             match plugin.update_bank_status(slot, parent, &slot_status, bank_id.into()) {
                 Err(err) => {
                     error!(
@@ -286,5 +332,40 @@ mod tests {
             *updates.lock().unwrap(),
             [(slot, Some(parent), SlotStatus::Dead(error))],
         );
+    }
+    #[test]
+    fn test_fork_only_slot_status_skips_dynamic_plugins() {
+        let builtin = TestSlotStatusPlugin::default();
+        let builtin_slots = builtin.slot_updates.clone();
+        let builtin_banks = builtin.updates.clone();
+        let dynamic = TestSlotStatusPlugin::default();
+        let dynamic_slots = dynamic.slot_updates.clone();
+        let dynamic_banks = dynamic.updates.clone();
+        let manager = GeyserPluginHost::from_plugins(vec![
+            Arc::new(LoadedGeyserPlugin::new_builtin(Box::new(builtin))),
+            loaded_test_plugin(dynamic),
+        ]);
+        let notifier = SlotStatusNotifierImpl::new(Arc::new(ArcSwap::from_pointee(manager)));
+        notifier.notify_slots_pruned_predicted(&[(43, Some(42))]);
+        notifier.notify_slots_pruned_confirmed(&[(44, Some(42))]);
+        notifier.notify_completed(45);
+        notifier.notify_banks_pruned_confirmed(&[(46, Some(42), BankId::new(3))]);
+        assert_eq!(
+            *builtin_slots.lock().unwrap(),
+            [
+                (43, Some(42), SlotStatus::PrunedPredicted),
+                (44, Some(42), SlotStatus::PrunedConfirmed),
+                (45, None, SlotStatus::Completed)
+            ]
+        );
+        assert_eq!(
+            *builtin_banks.lock().unwrap(),
+            [(46, Some(42), SlotStatus::PrunedConfirmed, 3)]
+        );
+        assert_eq!(
+            *dynamic_slots.lock().unwrap(),
+            [(45, None, SlotStatus::Completed)]
+        );
+        assert!(dynamic_banks.lock().unwrap().is_empty());
     }
 }

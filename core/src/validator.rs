@@ -67,7 +67,7 @@ use {
         MAX_GENESIS_ARCHIVE_UNPACKED_SIZE, OpenGenesisConfigError, open_genesis_config,
     },
     solana_geyser_plugin_manager::{
-        GeyserPluginManagerRequest,
+        BuiltinGeyserPluginFactory, GeyserPluginManagerRequest,
         contact_info_notifier::{
             self as geyser_contact_info_notifier, ContactInfoNotifier as GeyserContactInfoNotifier,
         },
@@ -345,6 +345,10 @@ pub struct ValidatorConfig {
     pub rpc_config: JsonRpcConfig,
     /// Specifies which plugins to start up with
     pub on_start_geyser_plugin_config_files: Option<Vec<PathBuf>>,
+    /// Factories for statically linked plugins. The manager owns each plugin
+    /// instance produced by these factories; the config never retains an
+    /// instance that could interfere with Geyser service shutdown.
+    pub builtin_geyser_plugin_factories: Vec<BuiltinGeyserPluginFactory>,
     pub geyser_plugin_always_enabled: bool,
     pub rpc_addrs: Option<(SocketAddr, SocketAddr)>, // (JsonRpc, JsonRpcPubSub)
     pub pubsub_config: PubSubConfig,
@@ -430,6 +434,10 @@ pub struct ValidatorConfig {
     pub bam_url: Arc<ArcSwap<Option<crate::bam_discovery::BamUrl>>>,
     /// Skips automatic multicast route detection and multicast receiver updates.
     pub disable_multicast_shred_check: bool,
+    /// Track transaction indexes for the built-in vault-mev transaction hooks.
+    pub track_transaction_indexes_for_vault_mev: bool,
+    /// Optional payer for mandatory paired Vault profit payments.
+    pub vault_mev_priority_fee_keypair: Option<Arc<Keypair>>,
 }
 
 impl ValidatorConfig {
@@ -445,6 +453,7 @@ impl ValidatorConfig {
             account_paths: Vec::new(),
             rpc_config: JsonRpcConfig::default_for_test(),
             on_start_geyser_plugin_config_files: None,
+            builtin_geyser_plugin_factories: Vec::new(),
             geyser_plugin_always_enabled: false,
             rpc_addrs: None,
             pubsub_config: PubSubConfig::default_for_tests(),
@@ -519,6 +528,8 @@ impl ValidatorConfig {
             tip_manager_config: TipManagerConfig::default(),
             bam_url: Arc::default(),
             disable_multicast_shred_check: false,
+            track_transaction_indexes_for_vault_mev: false,
+            vault_mev_priority_fee_keypair: None,
         }
     }
 
@@ -873,30 +884,38 @@ impl Validator {
             .as_ref()
             .map(Cow::Borrowed)
             .or_else(|| {
-                config
-                    .geyser_plugin_always_enabled
-                    .then_some(Cow::Owned(vec![]))
+                (config.geyser_plugin_always_enabled
+                    || !config.builtin_geyser_plugin_factories.is_empty())
+                .then_some(Cow::Owned(vec![]))
             });
-        let geyser_plugin_service =
-            if let Some(geyser_plugin_config_files) = geyser_plugin_config_files {
-                let (confirmed_bank_sender, confirmed_bank_receiver) = unbounded();
-                bank_notification_senders.push(confirmed_bank_sender);
-                let rpc_to_plugin_manager_receiver_and_exit =
-                    rpc_to_plugin_manager_receiver.map(|receiver| (receiver, exit.clone()));
-                Some(
-                    GeyserPluginService::new_with_receiver(
-                        confirmed_bank_receiver,
-                        config.geyser_plugin_always_enabled,
-                        geyser_plugin_config_files.as_ref(),
-                        rpc_to_plugin_manager_receiver_and_exit,
-                    )
-                    .map_err(|err| {
-                        ValidatorError::Other(format!("Failed to load the Geyser plugin: {err:?}"))
-                    })?,
+        let geyser_plugin_service = if let Some(geyser_plugin_config_files) =
+            geyser_plugin_config_files
+        {
+            info!(
+                "validator: initializing GeyserPluginService with configs {:?}, always_enabled={}",
+                geyser_plugin_config_files, config.geyser_plugin_always_enabled
+            );
+            let (confirmed_bank_sender, confirmed_bank_receiver) = unbounded();
+            bank_notification_senders.push(confirmed_bank_sender);
+            let rpc_to_plugin_manager_receiver_and_exit =
+                rpc_to_plugin_manager_receiver.map(|receiver| (receiver, exit.clone()));
+            let service = Some(
+                GeyserPluginService::new_with_receiver(
+                    confirmed_bank_receiver,
+                    config.geyser_plugin_always_enabled,
+                    geyser_plugin_config_files.as_ref(),
+                    &config.builtin_geyser_plugin_factories,
+                    rpc_to_plugin_manager_receiver_and_exit,
                 )
-            } else {
-                None
-            };
+                .map_err(|err| {
+                    ValidatorError::Other(format!("Failed to load the Geyser plugin: {err:?}"))
+                })?,
+            );
+            info!("validator: GeyserPluginService initialized");
+            service
+        } else {
+            None
+        };
 
         if config.voting_disabled {
             warn!("voting disabled");
@@ -976,6 +995,8 @@ impl Validator {
             deshred_transaction_notifier.is_some(),
             entry_notifier.is_some()
         );
+        // transaction_with_accounts notifications for statically linked consumers are
+        // registered directly after TPU construction; they do not use Geyser dispatch.
 
         let system_monitor_service = Some(SystemMonitorService::new(
             exit.clone(),
@@ -1172,7 +1193,11 @@ impl Validator {
                 exit.clone(),
             )
         };
-        let (record_sender, record_receiver) = record_channels(transaction_status_sender.is_some());
+        let (record_sender, record_receiver) = record_channels(
+            transaction_status_sender.is_some()
+                || config.track_transaction_indexes_for_vault_mev
+                || solana_ledger::blockstore_processor::transaction_with_accounts_sender_is_set(),
+        );
         let transaction_recorder = TransactionRecorder::new(record_sender);
         let poh_recorder = Arc::new(RwLock::new(poh_recorder));
         let (poh_controller, poh_service_message_receiver) = PohController::new();
@@ -1919,6 +1944,7 @@ impl Validator {
             config.tip_manager_config.clone(),
             broadcast_shred_receivers.clone(),
             config.bam_url.clone(),
+            config.vault_mev_priority_fee_keypair.clone(),
         );
 
         datapoint_info!(
@@ -2101,6 +2127,9 @@ impl Validator {
     }
 
     pub fn join(self) {
+        // Release the tx-submit API's handles (PoH recorder, bank forks, cluster info) so
+        // the stages below can observe their channels disconnecting.
+        crate::tx_submit_api::shutdown_tx_submit_api();
         drop(self.cluster_info);
 
         self.poh_service.join().expect("poh_service");
@@ -3459,6 +3488,15 @@ mod tests {
             error.to_string().contains("repair") && error.to_string().contains("is repeated"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn default_config_does_not_enable_vault_mev() {
+        let config = ValidatorConfig::default_for_test();
+        assert!(!config.track_transaction_indexes_for_vault_mev);
+        assert!(config.builtin_geyser_plugin_factories.is_empty());
+        assert!(config.on_start_geyser_plugin_config_files.is_none());
+        assert!(!config.geyser_plugin_always_enabled);
     }
 
     #[test]

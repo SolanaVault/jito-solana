@@ -30,6 +30,13 @@ use {
     scopeguard::defer,
     solana_clock::Slot,
     solana_cost_model::transaction_cost::TrackedCost,
+    solana_ledger::blockstore_processor::{
+        TransactionLeaderStatus, TransactionWithAccountsBatch, TxWithAccountsProducerSource,
+        build_commit_results_from_processing_results, collect_writable_account_infos,
+        next_tx_with_accounts_source_batch_seq, send_transaction_with_accounts_batch,
+        transaction_with_accounts_filter_version, transaction_with_accounts_notifications_enabled,
+        transaction_with_accounts_sender_is_set,
+    },
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
@@ -40,12 +47,15 @@ use {
         },
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
-            TransactionBatchWithIndexes, TransactionStatusSender, check_block_cost_limits,
-            execute_batch,
+            CapturedExecution, TransactionBatchWithIndexes, TransactionStatusSender,
+            check_block_cost_limits, execute_batch_with_capture,
         },
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
-    solana_runtime_transaction::runtime_transaction::ReplayTransaction,
+    solana_runtime_transaction::{
+        runtime_transaction::ReplayTransaction, transaction_with_meta::TransactionWithMeta,
+    },
+    solana_svm::transaction_processing_result::TransactionProcessingResult,
     solana_svm_timings::ExecuteTimings,
     solana_transaction_error::{TransactionError, TransactionResult as Result},
     solana_unified_scheduler_logic::{
@@ -62,7 +72,7 @@ use {
             atomic::{AtomicU64, Ordering::Relaxed},
         },
         thread::{self, JoinHandle, sleep},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     },
 };
 
@@ -624,6 +634,38 @@ where
     }
 }
 
+/// Account state captured by the handler for delivery after the scheduler's block-cost check.
+pub struct ReplayAccountCapture {
+    commit_completed_at: Instant,
+    batch: TransactionWithAccountsBatch,
+}
+
+impl ReplayAccountCapture {
+    fn publish(self) {
+        let Self {
+            commit_completed_at,
+            mut batch,
+        } = self;
+        let cost_gate_passed_at = Instant::now();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let duration_us =
+            |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        batch.producer_recorded_at_ms = now_ms.saturating_sub(
+            u64::try_from(commit_completed_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        batch.producer_sent_at_ms = now_ms;
+        batch.replay_commit_to_cost_gate_us = Some(duration_us(
+            cost_gate_passed_at.saturating_duration_since(commit_completed_at),
+        ));
+        batch.replay_cost_gate_to_notifier_us = Some(duration_us(cost_gate_passed_at.elapsed()));
+        send_transaction_with_accounts_batch(batch);
+    }
+}
+
 pub trait TaskHandler: Send + Sync + Debug + Sized + 'static {
     fn handle(
         timings: &mut ExecuteTimings,
@@ -631,6 +673,15 @@ pub trait TaskHandler: Send + Sync + Debug + Sized + 'static {
         task: &Task,
         handler_context: &HandlerContext,
     ) -> Result<TrackedCost>;
+
+    fn handle_with_capture(
+        timings: &mut ExecuteTimings,
+        scheduling_context: &SchedulingContext,
+        task: &Task,
+        handler_context: &HandlerContext,
+    ) -> Result<(TrackedCost, Option<Box<ReplayAccountCapture>>)> {
+        Self::handle(timings, scheduling_context, task, handler_context).map(|cost| (cost, None))
+    }
 }
 
 #[derive(Debug)]
@@ -643,9 +694,25 @@ impl TaskHandler for DefaultTaskHandler {
         task: &Task,
         handler_context: &HandlerContext,
     ) -> Result<TrackedCost> {
+        Self::handle_with_capture(timings, scheduling_context, task, handler_context)
+            .map(|(cost, _)| cost)
+    }
+
+    fn handle_with_capture(
+        timings: &mut ExecuteTimings,
+        scheduling_context: &SchedulingContext,
+        task: &Task,
+        handler_context: &HandlerContext,
+    ) -> Result<(TrackedCost, Option<Box<ReplayAccountCapture>>)> {
         let bank = scheduling_context.bank();
         let transaction = task.transaction();
         let task_id = task.task_id();
+        let unified_scheduler_task_id = Some(task_id.try_into().unwrap_or(u64::MAX));
+        let unified_scheduler_thread_id = Some({
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&thread::current().id(), &mut hasher);
+            std::hash::Hasher::finish(&hasher)
+        });
 
         let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
 
@@ -655,7 +722,51 @@ impl TaskHandler for DefaultTaskHandler {
             transaction_indexes,
         };
 
-        let result = execute_batch(
+        if transaction_with_accounts_sender_is_set() {
+            // Emit an early lightweight coverage hint so downstream reordering can advance
+            // before account extraction and payload assembly complete.
+            let tx_index: usize = task_id.try_into().unwrap();
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let coverage_only_batch = TransactionWithAccountsBatch {
+                bank: Some(
+                    solana_ledger::blockstore_processor::TransactionWithAccountsBank::from_bank(
+                        bank,
+                    ),
+                ),
+                slot: bank.slot(),
+                unix_timestamp: bank.clock().unix_timestamp,
+                transactions: vec![],
+                commit_results: vec![],
+                writable_accounts: vec![],
+                account_filter_version: 0,
+                transaction_index: vec![Some(tx_index)],
+                is_leader: TransactionLeaderStatus::NotLeader,
+                bundle_id: None,
+                is_last_in_bundle: false,
+                source_batch_seq: next_tx_with_accounts_source_batch_seq(),
+                producer_source: TxWithAccountsProducerSource::ReplayBlockstore,
+                producer_recorded_at_ms: now_ms,
+                producer_sent_at_ms: now_ms,
+                replay_commit_to_cost_gate_us: None,
+                replay_cost_gate_to_notifier_us: None,
+                replay_entry_index: None,
+                unified_scheduler_task_id,
+                unified_scheduler_thread_id,
+            };
+            send_transaction_with_accounts_batch(coverage_only_batch);
+        }
+
+        let notify_accounts = transaction_with_accounts_notifications_enabled();
+        let account_filter_version = if notify_accounts {
+            transaction_with_accounts_filter_version()
+        } else {
+            0
+        };
+        let captured = execute_batch_with_capture(
             &batch_with_indexes,
             bank,
             handler_context.transaction_status_sender.as_ref(),
@@ -667,8 +778,77 @@ impl TaskHandler for DefaultTaskHandler {
             timings,
             handler_context.log_messages_bytes_limit,
             handler_context.prioritization_fee_cache.as_deref(),
-        )
-        .map(|tx_costs| tx_costs[0].tracked_cost());
+            |processing_results: &[TransactionProcessingResult]| {
+                if !notify_accounts {
+                    return None;
+                }
+                let transactions = batch_with_indexes
+                    .batch
+                    .sanitized_transactions()
+                    .iter()
+                    .map(|tx| tx.as_sanitized_transaction().into_owned())
+                    .collect::<Vec<_>>();
+                let writable_accounts = batch_with_indexes
+                    .batch
+                    .sanitized_transactions()
+                    .iter()
+                    .zip(processing_results)
+                    .map(|(tx, result)| {
+                        collect_writable_account_infos(
+                            tx.as_sanitized_transaction().as_ref(),
+                            result.as_ref().ok(),
+                            account_filter_version,
+                        )
+                    })
+                    .collect();
+                Some(TransactionWithAccountsBatch {
+                    bank: Some(
+                        solana_ledger::blockstore_processor::TransactionWithAccountsBank::from_bank(
+                            bank,
+                        ),
+                    ),
+                    slot: bank.slot(),
+                    unix_timestamp: bank.clock().unix_timestamp,
+                    transactions,
+                    commit_results: build_commit_results_from_processing_results(
+                        processing_results,
+                    ),
+                    writable_accounts,
+                    account_filter_version,
+                    transaction_index: vec![Some(task_id.try_into().unwrap())],
+                    is_leader: TransactionLeaderStatus::NotLeader,
+                    bundle_id: None,
+                    is_last_in_bundle: false,
+                    source_batch_seq: next_tx_with_accounts_source_batch_seq(),
+                    producer_source: TxWithAccountsProducerSource::ReplayBlockstore,
+                    // Producer timing is filled in once the cost gate has passed.
+                    producer_recorded_at_ms: 0,
+                    producer_sent_at_ms: 0,
+                    replay_commit_to_cost_gate_us: None,
+                    replay_cost_gate_to_notifier_us: None,
+                    replay_entry_index: None,
+                    unified_scheduler_task_id,
+                    unified_scheduler_thread_id,
+                })
+            },
+        );
+        let result = captured.map(
+            |CapturedExecution {
+                 captured,
+                 commit_completed_at,
+                 transaction_costs,
+             }| {
+                (
+                    transaction_costs[0].tracked_cost(),
+                    captured.map(|batch| {
+                        Box::new(ReplayAccountCapture {
+                            commit_completed_at,
+                            batch,
+                        })
+                    }),
+                )
+            },
+        );
         sleepless_testing::at(CheckPoint::TaskHandled(task_id));
         result
     }
@@ -676,7 +856,7 @@ impl TaskHandler for DefaultTaskHandler {
 
 struct ExecutedTask {
     task: Task,
-    result: Result<TrackedCost>,
+    result: Result<(TrackedCost, Option<Box<ReplayAccountCapture>>)>,
 }
 
 /// Each handler accumulates its timings here, and the scheduler thread merges them at the end
@@ -1310,7 +1490,8 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     ) -> ExecutedTask {
         debug!("handling task at {:?}", thread::current());
         let mut timings = ExecuteTimings::default();
-        let result = TH::handle(&mut timings, scheduling_context, &task, handler_context);
+        let result =
+            TH::handle_with_capture(&mut timings, scheduling_context, &task, handler_context);
         handler_timings.lock().unwrap().accumulate(&timings);
         ExecutedTask { task, result }
     }
@@ -1360,14 +1541,14 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         executed_task: &ExecutedTask,
         bank: &Bank,
     ) -> Result<()> {
-        let tracked_cost = executed_task.result.clone()?;
+        let (tracked_cost, _) = executed_task.result.as_ref().map_err(Clone::clone)?;
         while let Some(task) = state_machine.schedule_next_unblocked_task() {
             runnable_task_sender.send_payload(task).unwrap();
         }
         check_block_cost_limits(
             &mut bank.write_cost_tracker().unwrap(),
             executed_task.task.transaction(),
-            tracked_cost,
+            *tracked_cost,
         )
     }
 
@@ -1388,7 +1569,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // The most normal case
                 // This is only for block production.
                 assert_eq!(executed_task.consumed_block_size(), 0);
-
+                if let Ok((_, Some(capture))) = executed_task.result {
+                    capture.publish();
+                }
                 false
             }
             // This should never be observed because the scheduler thread makes all running

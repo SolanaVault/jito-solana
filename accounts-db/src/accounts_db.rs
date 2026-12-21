@@ -20,6 +20,8 @@
 
 mod accounts_db_config;
 mod geyser_plugin_utils;
+pub mod vault_program_accounts;
+use vault_program_accounts::{SnapshotKeys, VaultProgramIndex};
 pub(crate) mod stats;
 pub(crate) mod tests;
 
@@ -330,6 +332,7 @@ struct IndexGenerationAccumulator {
     num_zero_lamport_pubkeys: u64,
     /// Accounts with one of the requested owners seen by this thread
     pubkeys_by_owner: ahash::HashMap<Pubkey, Vec<Pubkey>>,
+    vault_keys: SnapshotKeys,
     slot_arena: IndexGenerationSlotArena,
 }
 impl IndexGenerationAccumulator {
@@ -347,6 +350,7 @@ impl IndexGenerationAccumulator {
             num_obsolete_accounts_skipped: 0,
             num_zero_lamport_pubkeys: 0,
             pubkeys_by_owner: ahash::HashMap::new(),
+            vault_keys: SnapshotKeys::default(),
             slot_arena: IndexGenerationSlotArena::default(),
         }
     }
@@ -366,6 +370,7 @@ impl IndexGenerationAccumulator {
             .expect("capitalization cannot overflow");
         self.num_obsolete_accounts_skipped += other.num_obsolete_accounts_skipped;
         self.num_zero_lamport_pubkeys += other.num_zero_lamport_pubkeys;
+        self.vault_keys.merge(other.vault_keys);
         for (owner, mut pubkeys) in other.pubkeys_by_owner.drain() {
             self.pubkeys_by_owner
                 .entry(owner)
@@ -734,6 +739,7 @@ pub struct AccountsDb {
     pub scan_tracker: ScanTracker,
 
     pub account_indexes: AccountSecondaryIndexes,
+    vault_program_index: Option<Box<VaultProgramIndex>>,
 
     /// Set of unique keys per slot which is used
     /// to drive clean_accounts
@@ -879,6 +885,7 @@ impl AccountsDb {
                 .unwrap_or(DEFAULT_MAX_ANCIENT_STORAGES),
             scan_tracker: ScanTracker::default(),
             account_indexes: accounts_db_config.account_indexes.unwrap_or_default(),
+            vault_program_index: VaultProgramIndex::new(accounts_db_config.vault_program_accounts),
             shrink_ratio: accounts_db_config.shrink_ratio,
             accounts_update_notifier,
             read_only_accounts_cache: ReadOnlyAccountsCache::new(
@@ -2626,6 +2633,18 @@ impl AccountsDb {
         populate_read_cache: PopulateReadCache,
         load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
     ) -> Option<(AccountSharedData, Slot)> {
+        self.do_load_with_index_cache::<true>(ancestors, pubkey, populate_read_cache, load_filter)
+    }
+
+    // Large Vault scans must not populate the primary in-memory index with
+    // millions of cold disk entries. Existing callers retain their cache policy.
+    fn do_load_with_index_cache<const CACHE_INDEX: bool>(
+        &self,
+        ancestors: &Ancestors,
+        pubkey: &Pubkey,
+        populate_read_cache: PopulateReadCache,
+        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
+    ) -> Option<(AccountSharedData, Slot)> {
         // Check the write cache first; a hit is the freshest version visible on this fork
         if let Some((cached_account, cached_slot)) =
             self.accounts_cache.load_latest(pubkey, ancestors)
@@ -2666,7 +2685,7 @@ impl AccountsDb {
         // stops referring to them, so it is present
         let (slot, mut account_accessor) =
             self.accounts_index
-                .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
+                .get_with_and_then(pubkey, ancestors, CACHE_INDEX, |slot_list_item| {
                     (
                         slot_list_item.slot(),
                         self.get_account_accessor(slot_list_item),
@@ -4245,6 +4264,11 @@ impl AccountsDb {
                 }
 
                 let account_shared_data = account.take_account();
+                // Publish candidate membership before the account becomes visible.
+                // This path must also run when all standard indexes are disabled.
+                if let Some(index) = &self.vault_program_index {
+                    index.record_write(pubkey, &account_shared_data);
+                }
                 let account_data_len = account_shared_data.data().len();
                 self.accounts_cache
                     .store(slot, bank_id, pubkey, account_shared_data);
@@ -4549,6 +4573,9 @@ impl AccountsDb {
                 if !is_account_zero_lamport {
                     accounts_data_len += data_len as u64;
                     all_accounts_are_zero_lamports = false;
+                    if let Some(index) = &self.vault_program_index {
+                        index.record_snapshot(&mut accum.vault_keys, account.pubkey, &account);
+                    }
                     if owners.contains(account.owner()) {
                         pubkeys_by_owner
                             .entry(*account.owner())
@@ -4986,6 +5013,12 @@ impl AccountsDb {
                 total_accum.capitalization,
             );
         };
+        if let Some(index) = &self.vault_program_index {
+            index.finish_snapshot(
+                total_accum.vault_keys,
+                limit_load_slot_count_from_snapshot.is_some(),
+            );
+        }
         let mut pubkeys_by_owner = total_accum.pubkeys_by_owner;
         for pubkeys in pubkeys_by_owner.values_mut() {
             pubkeys.par_sort_unstable();
