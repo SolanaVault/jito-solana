@@ -26,10 +26,10 @@ use {
         net::{IpAddr, SocketAddr, SocketAddrV4},
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     },
 };
 
@@ -209,6 +209,7 @@ impl TxLoopBuilder<OwnedUmem> {
         } = self;
 
         let queue_id = queue.id();
+        let if_index = queue.if_index();
         let (socket, tx) =
             Socket::tx(queue, umem, zero_copy, tx_size * 2, tx_size).map_err(|source| {
                 TxLoopError::CreateSocket {
@@ -228,6 +229,7 @@ impl TxLoopBuilder<OwnedUmem> {
 
         Ok(TxLoop {
             cpu_id,
+            if_index,
             src_mac,
             socket,
             ring,
@@ -255,6 +257,7 @@ fn align_ring_sizes(RingSizes { rx, tx }: RingSizes) -> RingSizes {
 
 pub struct TxLoop<U: Umem> {
     cpu_id: usize,
+    if_index: u32,
     src_mac: MacAddress,
     socket: Socket<U>,
     ring: TxRing<U::Frame>,
@@ -281,6 +284,11 @@ pub trait TxPacket {
 
     /// Returns true when this packet is expected to occasionally exceed the route MTU.
     fn allow_mtu_overflow(&self) -> bool;
+
+    /// Request a best-effort public copy when the normal route uses GRE.
+    fn duplicate_public(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -389,12 +397,17 @@ impl<T> Receiver<T> for TxReceiver<T> {
 }
 
 impl<U: Umem> TxLoop<U> {
-    pub fn run<T, Rx, D, R>(self, receiver: Rx, mut drop_item: D, mut route_fn: R)
-    where
+    pub fn run<T, Rx, D, R>(
+        self,
+        receiver: Rx,
+        mut drop_item: D,
+        mut route_fn: R,
+        exit: Arc<AtomicBool>,
+    ) where
         T: TxPacket,
         Rx: Receiver<T>,
         D: FnMut(T),
-        R: FnMut(&IpAddr) -> Option<NextHop>,
+        R: FnMut(&IpAddr, bool) -> [Option<NextHop>; 2],
     {
         // How long we sleep waiting to receive packets from the channel.
         const RECV_TIMEOUT: Duration = Duration::from_nanos(1000);
@@ -407,6 +420,7 @@ impl<U: Umem> TxLoop<U> {
 
         let TxLoop {
             cpu_id,
+            if_index,
             src_mac,
             socket,
             mut ring,
@@ -422,6 +436,9 @@ impl<U: Umem> TxLoop<U> {
 
         // How many descriptors are written into the TX ring but not yet committed.
         let mut written_uncommitted = 0;
+        let mut public_duplicates_requested = 0u64;
+        let mut public_duplicates_sent = 0u64;
+        let mut duplicate_reported_at = Instant::now();
 
         let mut timeouts = 0;
         loop {
@@ -431,6 +448,14 @@ impl<U: Umem> TxLoop<U> {
                     item
                 }
                 Err(TryRecvError::Empty) => {
+                    // Validator shutdown: senders may never disconnect (other
+                    // services can hold clones for their whole lifetime), so
+                    // the exit flag must be sufficient to stop this loop.
+                    if exit.load(Ordering::Relaxed) {
+                        commit_pending(&mut ring, &mut written_uncommitted);
+                        kick(&ring);
+                        return;
+                    }
                     if timeouts < MAX_TIMEOUTS {
                         timeouts += 1;
                         thread::sleep(RECV_TIMEOUT);
@@ -451,12 +476,16 @@ impl<U: Umem> TxLoop<U> {
             let ecn = item.ecn();
             let can_overflow_mtu = item.allow_mtu_overflow();
             for addr in item.dst_addrs().as_ref() {
+                // Observe route changes after any wait for TX capacity.
                 if ring.available() == 0 || umem.available() == 0 {
                     commit_pending(&mut ring, &mut written_uncommitted);
                     kick(&ring);
 
                     // loop until we have space for the next packet
                     loop {
+                        if exit.load(Ordering::Relaxed) {
+                            return;
+                        }
                         completion.sync(true);
                         // we haven't written any frames so we only need to sync the consumer position
                         ring.sync(false);
@@ -477,217 +506,252 @@ impl<U: Umem> TxLoop<U> {
                     }
                 }
 
-                // at this point we're guaranteed to have a frame to write the next packet into and
-                // a slot in the ring to submit it
-                let mut frame = umem.reserve().unwrap();
-                let IpAddr::V4(dst_ip) = addr.ip() else {
-                    panic!("IPv6 not supported");
-                };
-
-                let payload = item.payload().as_ref();
-                let len = payload.len();
-
-                let dst = addr.ip();
-                let Some(next_hop) = route_fn(&dst) else {
+                let routes = route_fn(&addr.ip(), item.duplicate_public());
+                let Some(normal) = routes[0].as_ref() else {
                     log::warn!("dropping packet: no route for peer {addr}");
-                    umem.release(frame);
                     continue;
                 };
-
-                if let Some(gre) = &next_hop.gre {
-                    let Some(dest_mac) = gre.underlay_mac_addr else {
-                        log::warn!(
-                            "dropping packet: GRE peer {addr} must be routed through {} on if{} \
-                             which has no known MAC address",
-                            gre.underlay_ip_addr,
-                            gre.underlay_if_index
-                        );
-                        umem.release(frame);
+                if item.duplicate_public() && normal.gre.is_some() {
+                    public_duplicates_requested = public_duplicates_requested.saturating_add(1);
+                }
+                let duplicate_src_ip = normal.preferred_src_ip.unwrap_or(*src_ip);
+                for (copy, next_hop) in routes.into_iter().enumerate() {
+                    let Some(next_hop) = next_hop else {
                         continue;
                     };
-
-                    let l3_inner_packet_len = INNER_PACKET_HEADER_SIZE + len;
-                    let l3_outer_gre_packet_len =
-                        IP_HEADER_SIZE + GRE_HEADER_BASE_SIZE + l3_inner_packet_len;
-
-                    if l3_inner_packet_len > gre.mtu as usize
-                        || l3_outer_gre_packet_len > next_hop.mtu as usize
+                    let is_public_copy = copy == 1;
+                    // Skip unavailable public copies without waiting or logging per-packet warnings.
+                    if is_public_copy
+                        && (next_hop.if_index != if_index
+                            || next_hop.mac_addr.is_none()
+                            || ring.available() == 0
+                            || umem.available() == 0)
                     {
-                        if !can_overflow_mtu {
-                            log::warn!(
-                                "dropping packet: GRE payload exceeds MTU for {addr}: L3 inner \
-                                 packet length {l3_inner_packet_len}, L3 outer GRE packet length \
-                                 {l3_outer_gre_packet_len}, MTU: {mtu}, underlay_mtu: \
-                                 {underlay_mtu}.",
-                                mtu = gre.mtu,
-                                underlay_mtu = next_hop.mtu
-                            );
-                        }
-                        umem.release(frame);
                         continue;
                     }
-
-                    let packet_len = gre_packet_size(len);
-                    if packet_len > umem_frame_size {
-                        log::warn!(
-                            "dropping packet: GRE packet size {packet_len} exceeds frame size \
-                             {umem_frame_size} for {addr}"
-                        );
-                        umem.release(frame);
-                        continue;
-                    }
-
-                    frame.set_len(packet_len);
-                    let mut packet = umem.map_frame_mut(frame);
-                    let inner_src_ip = next_hop.preferred_src_ip.as_ref().unwrap_or(src_ip);
-                    if let Err(err) = construct_gre_packet(
-                        &mut packet,
-                        &src_mac,
-                        &dest_mac,
-                        inner_src_ip,
-                        &dst_ip,
-                        src_port,
-                        addr.port(),
-                        payload,
-                        ecn,
-                        &gre.tunnel_info,
-                    ) {
-                        log::warn!("dropping packet: {err}");
-                        umem.release(packet.into_frame());
-                        continue;
-                    }
-                    frame = packet.into_frame();
-                } else if let Some(vlan) = &next_hop.vlan {
-                    // we need the MAC address to send the packet
-                    let Some(dest_mac) = next_hop.mac_addr else {
-                        log::warn!(
-                            "dropping packet: peer {addr} must be routed through {} which has no \
-                             known MAC address",
-                            next_hop.ip_addr
-                        );
-                        umem.release(frame);
-                        continue;
+                    let src_ip = if is_public_copy {
+                        &duplicate_src_ip
+                    } else {
+                        src_ip
+                    };
+                    // at this point we're guaranteed to have a frame to write the next packet into and
+                    // a slot in the ring to submit it
+                    let mut frame = umem.reserve().unwrap();
+                    let IpAddr::V4(dst_ip) = addr.ip() else {
+                        panic!("IPv6 not supported");
                     };
 
-                    // The 802.1Q tag is added at L2, so the L3 size compared against the MTU
-                    // is the same as the untagged path.
-                    let l3_packet_len = IP_HEADER_SIZE + UDP_HEADER_SIZE + len;
-                    if l3_packet_len > next_hop.mtu as usize {
-                        if !can_overflow_mtu {
+                    let payload = item.payload().as_ref();
+                    let len = payload.len();
+
+                    if let Some(gre) = &next_hop.gre {
+                        let Some(dest_mac) = gre.underlay_mac_addr else {
                             log::warn!(
-                                "dropping packet: packet size {l3_packet_len} exceeds MTU {mtu} \
-                                 for {addr}",
-                                mtu = next_hop.mtu
+                                "dropping packet: GRE peer {addr} must be routed through {} on \
+                                 if{} which has no known MAC address",
+                                gre.underlay_ip_addr,
+                                gre.underlay_if_index
                             );
+                            umem.release(frame);
+                            continue;
+                        };
+
+                        let l3_inner_packet_len = INNER_PACKET_HEADER_SIZE + len;
+                        let l3_outer_gre_packet_len =
+                            IP_HEADER_SIZE + GRE_HEADER_BASE_SIZE + l3_inner_packet_len;
+
+                        if l3_inner_packet_len > gre.mtu as usize
+                            || l3_outer_gre_packet_len > next_hop.mtu as usize
+                        {
+                            if !can_overflow_mtu {
+                                log::warn!(
+                                    "dropping packet: GRE payload exceeds MTU for {addr}: L3 \
+                                     inner packet length {l3_inner_packet_len}, L3 outer GRE \
+                                     packet length {l3_outer_gre_packet_len}, MTU: {mtu}, \
+                                     underlay_mtu: {underlay_mtu}.",
+                                    mtu = gre.mtu,
+                                    underlay_mtu = next_hop.mtu
+                                );
+                            }
+                            umem.release(frame);
+                            continue;
                         }
-                        umem.release(frame);
-                        continue;
-                    }
 
-                    let packet_len = VLAN_PACKET_HEADER_SIZE + len;
-                    if packet_len > umem_frame_size {
-                        log::warn!(
-                            "dropping packet: VLAN packet size {packet_len} exceeds frame size \
-                             {umem_frame_size} for {addr}"
-                        );
-                        umem.release(frame);
-                        continue;
-                    }
-
-                    frame.set_len(packet_len);
-                    let mut packet = umem.map_frame_mut(frame);
-
-                    // The route's preferred src is the IP assigned to the VLAN sub-interface,
-                    // which is the right inner src for traffic egressing this VLAN. Fall back
-                    // to the device's src IP if the route did not carry one.
-                    let inner_src_ip = next_hop.preferred_src_ip.as_ref().unwrap_or(src_ip);
-
-                    if !construct_vlan_packet(
-                        &mut packet,
-                        &src_mac.0,
-                        &dest_mac.0,
-                        inner_src_ip,
-                        &dst_ip,
-                        src_port,
-                        addr.port(),
-                        vlan.vid,
-                        vlan.pcp,
-                        payload,
-                        ecn,
-                    ) {
-                        log::warn!("dropping packet: VLAN frame did not fit in UMEM slot");
-                        umem.release(packet.into_frame());
-                        continue;
-                    }
-                    frame = packet.into_frame();
-                } else {
-                    // we need the MAC address to send the packet
-                    let Some(dest_mac) = next_hop.mac_addr else {
-                        log::warn!(
-                            "dropping packet: peer {addr} must be routed through {} which has no \
-                             known MAC address",
-                            next_hop.ip_addr
-                        );
-                        umem.release(frame);
-                        continue;
-                    };
-
-                    let l3_packet_len = IP_HEADER_SIZE + UDP_HEADER_SIZE + len;
-                    if l3_packet_len > next_hop.mtu as usize {
-                        if !can_overflow_mtu {
+                        let packet_len = gre_packet_size(len);
+                        if packet_len > umem_frame_size {
                             log::warn!(
-                                "dropping packet: packet size {l3_packet_len} exceeds MTU {mtu} \
-                                 for {addr}",
-                                mtu = next_hop.mtu
+                                "dropping packet: GRE packet size {packet_len} exceeds frame size \
+                                 {umem_frame_size} for {addr}"
                             );
+                            umem.release(frame);
+                            continue;
                         }
-                        umem.release(frame);
-                        continue;
+
+                        frame.set_len(packet_len);
+                        let mut packet = umem.map_frame_mut(frame);
+                        let inner_src_ip = next_hop.preferred_src_ip.as_ref().unwrap_or(src_ip);
+                        if let Err(err) = construct_gre_packet(
+                            &mut packet,
+                            &src_mac,
+                            &dest_mac,
+                            inner_src_ip,
+                            &dst_ip,
+                            src_port,
+                            addr.port(),
+                            payload,
+                            ecn,
+                            &gre.tunnel_info,
+                        ) {
+                            log::warn!("dropping packet: {err}");
+                            umem.release(packet.into_frame());
+                            continue;
+                        }
+                        frame = packet.into_frame();
+                    } else if let Some(vlan) = &next_hop.vlan {
+                        // we need the MAC address to send the packet
+                        let Some(dest_mac) = next_hop.mac_addr else {
+                            log::warn!(
+                                "dropping packet: peer {addr} must be routed through {} which has \
+                                 no known MAC address",
+                                next_hop.ip_addr
+                            );
+                            umem.release(frame);
+                            continue;
+                        };
+
+                        // The 802.1Q tag is added at L2, so the L3 size compared against the MTU
+                        // is the same as the untagged path.
+                        let l3_packet_len = IP_HEADER_SIZE + UDP_HEADER_SIZE + len;
+                        if l3_packet_len > next_hop.mtu as usize {
+                            if !can_overflow_mtu {
+                                log::warn!(
+                                    "dropping packet: packet size {l3_packet_len} exceeds MTU \
+                                     {mtu} for {addr}",
+                                    mtu = next_hop.mtu
+                                );
+                            }
+                            umem.release(frame);
+                            continue;
+                        }
+
+                        let packet_len = VLAN_PACKET_HEADER_SIZE + len;
+                        if packet_len > umem_frame_size {
+                            log::warn!(
+                                "dropping packet: VLAN packet size {packet_len} exceeds frame \
+                                 size {umem_frame_size} for {addr}"
+                            );
+                            umem.release(frame);
+                            continue;
+                        }
+
+                        frame.set_len(packet_len);
+                        let mut packet = umem.map_frame_mut(frame);
+
+                        // The route's preferred src is the IP assigned to the VLAN sub-interface,
+                        // which is the right inner src for traffic egressing this VLAN. Fall back
+                        // to the device's src IP if the route did not carry one.
+                        let inner_src_ip = next_hop.preferred_src_ip.as_ref().unwrap_or(src_ip);
+
+                        if !construct_vlan_packet(
+                            &mut packet,
+                            &src_mac.0,
+                            &dest_mac.0,
+                            inner_src_ip,
+                            &dst_ip,
+                            src_port,
+                            addr.port(),
+                            vlan.vid,
+                            vlan.pcp,
+                            payload,
+                            ecn,
+                        ) {
+                            log::warn!("dropping packet: VLAN frame did not fit in UMEM slot");
+                            umem.release(packet.into_frame());
+                            continue;
+                        }
+                        frame = packet.into_frame();
+                    } else {
+                        // we need the MAC address to send the packet
+                        let Some(dest_mac) = next_hop.mac_addr else {
+                            log::warn!(
+                                "dropping packet: peer {addr} must be routed through {} which has \
+                                 no known MAC address",
+                                next_hop.ip_addr
+                            );
+                            umem.release(frame);
+                            continue;
+                        };
+
+                        let l3_packet_len = IP_HEADER_SIZE + UDP_HEADER_SIZE + len;
+                        if l3_packet_len > next_hop.mtu as usize {
+                            if !can_overflow_mtu {
+                                log::warn!(
+                                    "dropping packet: packet size {l3_packet_len} exceeds MTU \
+                                     {mtu} for {addr}",
+                                    mtu = next_hop.mtu
+                                );
+                            }
+                            umem.release(frame);
+                            continue;
+                        }
+
+                        let packet_len = PACKET_HEADER_SIZE + len;
+                        if packet_len > umem_frame_size {
+                            log::warn!(
+                                "dropping packet: packet size {packet_len} exceeds frame size \
+                                 {umem_frame_size} for {addr}"
+                            );
+                            umem.release(frame);
+                            continue;
+                        }
+
+                        frame.set_len(packet_len);
+                        let mut packet = umem.map_frame_mut(frame);
+
+                        if !construct_packet(
+                            &mut packet,
+                            &src_mac.0,
+                            &dest_mac.0,
+                            src_ip,
+                            &dst_ip,
+                            src_port,
+                            addr.port(),
+                            payload,
+                            ecn,
+                        ) {
+                            log::warn!("dropping packet: frame did not fit in UMEM slot");
+                            umem.release(packet.into_frame());
+                            continue;
+                        }
+                        frame = packet.into_frame();
                     }
 
-                    let packet_len = PACKET_HEADER_SIZE + len;
-                    if packet_len > umem_frame_size {
-                        log::warn!(
-                            "dropping packet: packet size {packet_len} exceeds frame size \
-                             {umem_frame_size} for {addr}"
-                        );
-                        umem.release(frame);
-                        continue;
+                    ring.write(frame, 0)
+                        .map_err(|_| "ring full")
+                        // this should never happen as we check for available slots above
+                        .expect("failed to write to ring");
+
+                    written_uncommitted += 1;
+                    if is_public_copy {
+                        public_duplicates_sent = public_duplicates_sent.saturating_add(1);
                     }
 
-                    frame.set_len(packet_len);
-                    let mut packet = umem.map_frame_mut(frame);
-
-                    if !construct_packet(
-                        &mut packet,
-                        &src_mac.0,
-                        &dest_mac.0,
-                        src_ip,
-                        &dst_ip,
-                        src_port,
-                        addr.port(),
-                        payload,
-                        ecn,
-                    ) {
-                        log::warn!("dropping packet: frame did not fit in UMEM slot");
-                        umem.release(packet.into_frame());
-                        continue;
+                    // check if it's time to publish descriptors and kick the driver
+                    if written_uncommitted >= BATCH_SIZE {
+                        commit_pending(&mut ring, &mut written_uncommitted);
+                        kick(&ring);
                     }
-                    frame = packet.into_frame();
                 }
-
-                ring.write(frame, 0)
-                    .map_err(|_| "ring full")
-                    // this should never happen as we check for available slots above
-                    .expect("failed to write to ring");
-
-                written_uncommitted += 1;
-
-                // check if it's time to publish descriptors and kick the driver
-                if written_uncommitted >= BATCH_SIZE {
-                    commit_pending(&mut ring, &mut written_uncommitted);
-                    kick(&ring);
-                }
+            }
+            if item.duplicate_public() && duplicate_reported_at.elapsed() >= Duration::from_secs(60)
+            {
+                log::info!(
+                    "XDP public duplicates on CPU {cpu_id}: \
+                     requested={public_duplicates_requested} sent={public_duplicates_sent} \
+                     skipped={}",
+                    public_duplicates_requested.saturating_sub(public_duplicates_sent)
+                );
+                duplicate_reported_at = Instant::now();
             }
             drop_item(item);
         }

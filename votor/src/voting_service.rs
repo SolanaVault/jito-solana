@@ -3,7 +3,10 @@ use {
         certificate::Certificate, consensus_message::VoteMessage,
         reward_certificate::NUM_SLOTS_FOR_REWARD, vote::Vote, wire::VersionedWireConsensusMessage,
     },
-    agave_votor_transport::endpoint::EgressMessage,
+    agave_votor_transport::{
+        delivery::{MAX_REWARD_AGE, OutboundMessage, RewardVote},
+        endpoint::EgressMessage,
+    },
     bytes::Bytes,
     crossbeam_channel::{Receiver, RecvTimeoutError},
     solana_clock::Slot,
@@ -11,13 +14,16 @@ use {
     solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_pubkey::Pubkey,
     solana_runtime::{
-        slot_params::slot_time_feature_gates,
+        bank_forks::SharableBanks, slot_params::slot_time_feature_gates,
         validated_block_finalization::ValidatedBlockFinalizationCert,
     },
     std::{
         collections::{BTreeMap, HashSet},
         ops::Bound::{Excluded, Included, Unbounded},
-        sync::{Arc, RwLock},
+        sync::{
+            Arc, RwLock,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
         thread::{self, Builder, JoinHandle},
         time::{Duration, Instant},
     },
@@ -68,113 +74,23 @@ pub fn votor_rate_limit_pps() -> usize {
 /// How often we should refresh messages from the standstill queue
 const STANDSTILL_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Delays, relative to the broadcast, of the extra copies of reward votes
-/// (Notarize or Skip) sent to the leader that builds its reward certificate.
-///
-/// These were picked mostly empirically, based on measurements.
-const REWARD_VOTE_COPY_DELAYS: [Duration; 3] = [
-    Duration::from_millis(400), // do not retry immediately, let congestion dissipate
-    Duration::from_millis(800),
-    Duration::from_millis(1200), // 1600 ms is cutoff for when reward leader is making its block
-];
-
-/// Cap on pending reward vote copies (not votes). Bounds the cost of scanning
-/// `pending` during e.g. replay/catchup, where many votes may be cast in a short burst.
-const MAX_PENDING_REWARD_VOTE_COPIES: usize = 128;
-
-/// A pending copy of one of our reward votes.
-struct RewardVoteCopy {
-    due: Instant,
-    /// Leader of the slot that builds the reward certificate for the vote.
-    reward_leader: Pubkey,
-    message: Bytes,
-}
-
-/// Copies of our own reward votes waiting to be sent to their reward leaders.
-///
-/// Holds at most `REWARD_VOTE_COPY_DELAYS.len()` entries per vote cast.
-#[derive(Default)]
-struct RewardVoteCopies {
-    pending: Vec<RewardVoteCopy>,
-}
-
-impl RewardVoteCopies {
-    /// Schedule copies of `message` for the leader that builds the reward certificate
-    /// for `vote`, if `vote` counts towards rewards and that leader is not us.
-    fn schedule(
-        &mut self,
-        vote: &Vote,
-        message: &Bytes,
-        my_pubkey: Pubkey,
-        leader_schedule_cache: &LeaderScheduleCache,
-    ) {
-        if !vote.counts_for_rewards() {
-            return;
-        }
-        let reward_slot = vote.slot().saturating_add(NUM_SLOTS_FOR_REWARD);
-        let Some(reward_leader) = leader_schedule_cache.slot_leader_at(reward_slot, None) else {
-            return;
-        };
-        // Our own votes do not get lost
-        if reward_leader.id == my_pubkey {
-            return;
-        }
-        if self
-            .pending
-            .len()
-            .saturating_add(REWARD_VOTE_COPY_DELAYS.len())
-            > MAX_PENDING_REWARD_VOTE_COPIES
-        {
-            return;
-        }
-        let now = Instant::now();
-        self.pending
-            .extend(REWARD_VOTE_COPY_DELAYS.iter().map(|delay| {
-                RewardVoteCopy {
-                    due: now
-                        .checked_add(*delay)
-                        .expect("copy delays are sub-second and cannot overflow Instant"),
-                    reward_leader: reward_leader.id,
-                    message: message.clone(),
-                }
-            }));
-    }
-
-    /// Send every copy that is due. In standstill all pending copies are dropped
-    /// to stay within the rate budget.
-    fn send_due(&mut self, in_standstill: bool, egress: &mpsc::Sender<EgressMessage>) {
-        if in_standstill {
-            self.pending.clear();
-            return;
-        }
-        let now = Instant::now();
-        self.pending.retain(|copy| {
-            if copy.due > now {
-                return true;
-            }
-            VotingService::send_to_egress(
-                EgressMessage::Unicast {
-                    peer: copy.reward_leader,
-                    message: copy.message.clone(),
-                },
-                egress,
-            );
-            false
-        });
-    }
-
-    /// When the next copy is due, if any are pending.
-    fn next_due(&self) -> Option<Instant> {
-        self.pending.iter().map(|copy| copy.due).min()
-    }
-}
-
 #[derive(Debug)]
 pub enum BLSOp {
-    PushVote { vote: Arc<VoteMessage> },
-    PushCertificates { certificates: Vec<Arc<Certificate>> },
-    RefreshVotes { votes: Vec<Arc<VoteMessage>> },
-    RefreshCertificates { certificates: Vec<Arc<Certificate>> },
+    PushVote {
+        vote: Arc<VoteMessage>,
+        identity: Pubkey,
+        created_at: Instant,
+    },
+    PushCertificates {
+        certificates: Vec<Arc<Certificate>>,
+    },
+    RefreshVotes {
+        votes: Vec<Arc<VoteMessage>>,
+        identity: Pubkey,
+    },
+    RefreshCertificates {
+        certificates: Vec<Arc<Certificate>>,
+    },
 }
 
 #[derive(Debug)]
@@ -299,6 +215,59 @@ impl StandstillRefreshQueue {
     }
 }
 
+/// Resolve the reward leader using the vote's slot, including across epoch boundaries.
+struct RewardRouting {
+    leader_schedule: Arc<LeaderScheduleCache>,
+    banks: SharableBanks,
+    finalized_slot: Arc<AtomicU64>,
+    retry_cancelled: Arc<AtomicBool>,
+}
+
+impl RewardRouting {
+    fn set_standstill(&mut self, in_standstill: bool) {
+        if in_standstill {
+            self.retry_cancelled.store(true, Ordering::Relaxed);
+        } else if self.retry_cancelled.load(Ordering::Relaxed) {
+            // Votes from before standstill must stay cancelled after progress resumes.
+            self.retry_cancelled = Arc::default();
+        }
+    }
+
+    fn for_vote(&self, vote: &Vote, identity: Pubkey, created_at: Instant) -> Option<RewardVote> {
+        if self.retry_cancelled.load(Ordering::Relaxed) || !vote.counts_for_rewards() {
+            return None;
+        }
+        let slot = vote.slot();
+        let reward_slot = slot.checked_add(NUM_SLOTS_FOR_REWARD)?;
+        if self.finalized_slot.load(Ordering::Relaxed) >= reward_slot {
+            return None;
+        }
+        let root = self.banks.root();
+        if root.slot() >= reward_slot {
+            return None;
+        }
+        let leader = self
+            .leader_schedule
+            .slot_leader_at(reward_slot, Some(&root))?
+            .id;
+        if leader == identity {
+            return None;
+        }
+        let lifetime = Duration::from_nanos(
+            root.slot_range_duration_nanos(slot, reward_slot)
+                .min(MAX_REWARD_AGE.as_nanos()) as u64,
+        );
+        Some(RewardVote {
+            slot,
+            reward_slot,
+            leader,
+            expires_at: created_at.checked_add(lifetime)?,
+            finalized_slot: self.finalized_slot.clone(),
+            retry_cancelled: self.retry_cancelled.clone(),
+        })
+    }
+}
+
 pub struct VotingService {
     thread_hdl: JoinHandle<()>,
 }
@@ -308,34 +277,44 @@ impl VotingService {
         bls_receiver: Receiver<BLSOp>,
         cluster_info: Arc<ClusterInfo>,
         egress: mpsc::Sender<EgressMessage>,
-        leader_schedule_cache: Arc<LeaderScheduleCache>,
         highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+        leader_schedule: Arc<LeaderScheduleCache>,
+        banks: SharableBanks,
     ) -> Self {
         let mut standstill_queue = StandstillRefreshQueue::default();
-        let mut reward_vote_copies = RewardVoteCopies::default();
+        let mut routing = RewardRouting {
+            leader_schedule,
+            banks,
+            finalized_slot: Arc::new(AtomicU64::new(0)),
+            retry_cancelled: Arc::default(),
+        };
         let thread_hdl = Builder::new()
             .name("solVotorVoteSvc".to_string())
             .spawn(move || {
                 info!("AlpenglowVotingService has started");
+                let mut identity = cluster_info.id();
                 loop {
+                    let current_identity = cluster_info.id();
+                    if current_identity != identity {
+                        // Cached standstill messages belong to the old signer too.
+                        standstill_queue = StandstillRefreshQueue::default();
+                        identity = current_identity;
+                    }
+                    if let Some(finalized) = highest_finalized.read().unwrap().as_ref() {
+                        routing
+                            .finalized_slot
+                            .fetch_max(finalized.slot().slot(), Ordering::Relaxed);
+                    }
                     Self::maybe_handle_standstill_queue(
                         &mut standstill_queue,
                         highest_finalized.as_ref(),
                         &cluster_info,
+                        identity,
                         &egress,
                     );
-                    // The standstill queue is only populated while in standstill.
-                    let in_standstill = !standstill_queue.is_empty();
-                    reward_vote_copies.send_due(in_standstill, &egress);
 
-                    let timeout =
-                        reward_vote_copies
-                            .next_due()
-                            .map_or(STANDSTILL_REFRESH_INTERVAL, |due| {
-                                due.saturating_duration_since(Instant::now())
-                                    .min(STANDSTILL_REFRESH_INTERVAL)
-                            });
-                    let bls_op = match bls_receiver.recv_timeout(timeout) {
+                    routing.set_standstill(!standstill_queue.is_empty());
+                    let bls_op = match bls_receiver.recv_timeout(Duration::from_millis(100)) {
                         Ok(bls_op) => bls_op,
                         Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -345,8 +324,7 @@ impl VotingService {
                         bls_op,
                         &egress,
                         &mut standstill_queue,
-                        &mut reward_vote_copies,
-                        &leader_schedule_cache,
+                        &routing,
                     );
                 }
                 info!("AlpenglowVotingService has stopped");
@@ -360,6 +338,7 @@ impl VotingService {
         standstill_queue: &mut StandstillRefreshQueue,
         highest_finalized: &RwLock<Option<ValidatedBlockFinalizationCert>>,
         cluster_info: &ClusterInfo,
+        identity: Pubkey,
         egress: &mpsc::Sender<EgressMessage>,
     ) {
         if !standstill_queue.should_refresh() {
@@ -389,7 +368,7 @@ impl VotingService {
                     certificate,
                     cluster_info.my_shred_version(),
                 );
-                Self::broadcast_consensus_message(&message, egress);
+                Self::broadcast_consensus_message(&message, identity, None, Instant::now(), egress);
                 num_sent_messages = num_sent_messages.saturating_add(1);
             }
         }
@@ -397,7 +376,7 @@ impl VotingService {
         // Refresh the next messages from the queue while adhering to the budget
         let remaining_budget = STANDSTILL_REFRESH_BATCH_SIZE.saturating_sub(num_sent_messages);
         standstill_queue.for_next_n_messages(remaining_budget, |message| {
-            Self::broadcast_consensus_message(message, egress);
+            Self::broadcast_consensus_message(message, identity, None, Instant::now(), egress);
         });
 
         standstill_queue.reset_refresh_timer();
@@ -405,27 +384,26 @@ impl VotingService {
 
     /// Serialize a consensus message and hand it to the endpoint. The
     /// endpoint fans it out to every connected peer.
-    /// Returns the serialized message, or `None` if serialization failed.
     fn broadcast_consensus_message(
         message: &VersionedWireConsensusMessage,
+        identity: Pubkey,
+        reward: Option<RewardVote>,
+        created_at: Instant,
         egress: &mpsc::Sender<EgressMessage>,
-    ) -> Option<Bytes> {
+    ) {
         let buf = match wincode::serialize(message) {
             Ok(buf) => Bytes::from(buf),
             Err(err) => {
                 error!("Failed to serialize alpenglow message: {err:?}");
-                return None;
+                return;
             }
         };
 
-        Self::send_to_egress(EgressMessage::Broadcast(buf.clone()), egress);
-        Some(buf)
-    }
-
-    fn send_to_egress(message: EgressMessage, egress: &mpsc::Sender<EgressMessage>) {
         // Drop on full / closed channel: votor consensus tolerates loss, we
         // never want to backpressure into consensus, but will shout loudly.
-        match egress.try_send(message) {
+        match egress.try_send(EgressMessage::Consensus(OutboundMessage::consensus_at(
+            buf, identity, reward, created_at,
+        ))) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 error!("alpenglow transport egress channel full; dropping votes/certs!");
@@ -442,24 +420,23 @@ impl VotingService {
         bls_op: BLSOp,
         egress: &mpsc::Sender<EgressMessage>,
         standstill_queue: &mut StandstillRefreshQueue,
-        reward_vote_copies: &mut RewardVoteCopies,
-        leader_schedule_cache: &LeaderScheduleCache,
+        routing: &RewardRouting,
     ) {
         match bls_op {
-            BLSOp::PushVote { vote } => {
-                let vote_kind = vote.vote;
+            BLSOp::PushVote {
+                vote,
+                identity,
+                created_at,
+            } => {
+                if identity != cluster_info.id() {
+                    return;
+                }
+                let reward = routing.for_vote(&vote.vote, identity, created_at);
                 let msg = VersionedWireConsensusMessage::new_from_vote(
                     Arc::unwrap_or_clone(vote),
                     cluster_info.my_shred_version(),
                 );
-                if let Some(buf) = Self::broadcast_consensus_message(&msg, egress) {
-                    reward_vote_copies.schedule(
-                        &vote_kind,
-                        &buf,
-                        cluster_info.id(),
-                        leader_schedule_cache,
-                    );
-                }
+                Self::broadcast_consensus_message(&msg, identity, reward, created_at, egress);
             }
             BLSOp::PushCertificates { certificates } => {
                 for certificate in certificates {
@@ -467,10 +444,19 @@ impl VotingService {
                         Arc::unwrap_or_clone(certificate),
                         cluster_info.my_shred_version(),
                     );
-                    Self::broadcast_consensus_message(&msg, egress);
+                    Self::broadcast_consensus_message(
+                        &msg,
+                        cluster_info.id(),
+                        None,
+                        Instant::now(),
+                        egress,
+                    );
                 }
             }
-            BLSOp::RefreshVotes { votes } => {
+            BLSOp::RefreshVotes { votes, identity } => {
+                if identity != cluster_info.id() {
+                    return;
+                }
                 for vote in votes {
                     let msg = VersionedWireConsensusMessage::new_from_vote(
                         Arc::unwrap_or_clone(vote),
@@ -538,6 +524,7 @@ mod tests {
         std::{
             collections::HashMap,
             net::SocketAddr,
+            num::NonZero,
             sync::{Arc, RwLock},
         },
         test_case::test_case,
@@ -683,6 +670,136 @@ mod tests {
         assert_eq!(queue.next_messages(10), vec![(7, vote_7)]);
     }
 
+    #[test]
+    fn reward_routing_uses_reward_epoch_and_only_eligible_votes() {
+        use solana_leader_schedule::{LeaderSchedule, SlotLeader};
+        let validators = vec![
+            ValidatorVoteKeypairs::new_rand(),
+            ValidatorVoteKeypairs::new_rand(),
+        ];
+        let genesis =
+            create_genesis_config_with_vote_accounts(1_000_000_000, &validators, vec![100, 100]);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let slot = bank.epoch_schedule().get_last_slot_in_epoch(0) - 3;
+        let reward_slot = slot + NUM_SLOTS_FOR_REWARD;
+        let bank_forks = BankForks::new_rw_arc(bank);
+        let banks = bank_forks.read().unwrap().sharable_banks();
+        let schedule = LeaderScheduleCache::new_from_bank(&banks.root());
+        let old_leader = Pubkey::new_unique();
+        let new_leader = Pubkey::new_unique();
+        for (epoch, id) in [(0, old_leader), (1, new_leader)] {
+            schedule.cached_schedules.write().unwrap().0.insert(
+                epoch,
+                Arc::new(LeaderSchedule::new_from_schedule(
+                    vec![SlotLeader {
+                        id,
+                        vote_address: Pubkey::new_unique(),
+                    }],
+                    NonZero::new(1).unwrap(),
+                )),
+            );
+        }
+        let mut routing = RewardRouting {
+            leader_schedule: Arc::new(schedule),
+            banks,
+            finalized_slot: Arc::new(AtomicU64::new(slot)),
+            retry_cancelled: Arc::default(),
+        };
+        let identity = Pubkey::new_unique();
+        let vote = Vote::new_skip_vote(slot);
+        let route = routing.for_vote(&vote, identity, Instant::now()).unwrap();
+        assert_eq!(route.reward_slot, reward_slot);
+        assert_eq!(route.leader, new_leader);
+        routing.set_standstill(true);
+        assert!(route.retry_cancelled.load(Ordering::Relaxed));
+        assert!(routing.for_vote(&vote, identity, Instant::now()).is_none());
+        routing.set_standstill(false);
+        assert!(route.retry_cancelled.load(Ordering::Relaxed));
+        let created_at = Instant::now() - Duration::from_millis(500);
+        let delayed = routing.for_vote(&vote, identity, created_at).unwrap();
+        let expected_lifetime = Duration::from_nanos(
+            routing
+                .banks
+                .root()
+                .slot_range_duration_nanos(slot, reward_slot)
+                .min(MAX_REWARD_AGE.as_nanos()) as u64,
+        );
+        assert_eq!(delayed.expires_at, created_at + expected_lifetime);
+        assert!(
+            routing
+                .for_vote(&Vote::new_finalization_vote(slot), identity, Instant::now())
+                .is_none()
+        );
+        assert!(
+            routing
+                .for_vote(
+                    &Vote::new_skip_fallback_vote(slot),
+                    identity,
+                    Instant::now()
+                )
+                .is_none()
+        );
+        assert!(
+            routing
+                .for_vote(&vote, new_leader, Instant::now())
+                .is_none()
+        );
+        assert!(
+            routing
+                .for_vote(&Vote::new_skip_vote(u64::MAX), identity, Instant::now())
+                .is_none()
+        );
+        routing.finalized_slot.store(reward_slot, Ordering::Relaxed);
+        assert!(routing.for_vote(&vote, identity, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn queued_votes_from_old_identity_never_enter_egress_or_refresh_queue() {
+        let key = Keypair::new();
+        let cluster = ClusterInfo::new(
+            ContactInfo::new_localhost(&key.pubkey(), 0),
+            Arc::new(key),
+            SocketAddrSpace::Unspecified,
+        );
+        let validators = vec![ValidatorVoteKeypairs::new_rand()];
+        let genesis =
+            create_genesis_config_with_vote_accounts(1_000_000_000, &validators, vec![100]);
+        let forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis.genesis_config));
+        let banks = forks.read().unwrap().sharable_banks();
+        let routing = RewardRouting {
+            leader_schedule: Arc::new(LeaderScheduleCache::new_from_bank(&banks.root())),
+            banks,
+            finalized_slot: Arc::new(AtomicU64::new(0)),
+            retry_cancelled: Arc::default(),
+        };
+        let (egress, mut receiver) = mpsc::channel(10);
+        let vote = Arc::new(test_vote(Vote::new_skip_vote(5), 0, 0));
+        let mut queue = StandstillRefreshQueue::default();
+        VotingService::handle_bls_op(
+            &cluster,
+            BLSOp::PushVote {
+                created_at: Instant::now(),
+                vote: vote.clone(),
+                identity: Pubkey::new_unique(),
+            },
+            &egress,
+            &mut queue,
+            &routing,
+        );
+        VotingService::handle_bls_op(
+            &cluster,
+            BLSOp::RefreshVotes {
+                votes: vec![vote],
+                identity: Pubkey::new_unique(),
+            },
+            &egress,
+            &mut queue,
+            &routing,
+        );
+        assert!(receiver.try_recv().is_err());
+        assert!(queue.is_empty());
+    }
+
     /// Spin up a votor transport endpoint with the given keypair.
     /// Inbound admission follows `peer_list_receiver`.
     fn spawn_endpoint(
@@ -725,22 +842,23 @@ mod tests {
         spy_listener: (Pubkey, SocketAddr),
         egress: mpsc::Sender<EgressMessage>,
         peer_list: PeerListSender,
+        keypair: Keypair,
     ) -> (
         VotingService,
         PeerListService,
         Vec<ValidatorVoteKeypairs>,
         Arc<ClusterInfo>,
     ) {
-        let validator_keypairs = (0..10)
+        let mut validator_keypairs = (0..10)
             .map(|_| ValidatorVoteKeypairs::new_rand())
             .collect::<Vec<_>>();
+        validator_keypairs[0].node_keypair = keypair;
         let genesis = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             &validator_keypairs,
             vec![100; validator_keypairs.len()],
         );
         let bank0 = Bank::new_for_tests(&genesis.genesis_config);
-        let leader_schedule_cache = Arc::new(LeaderScheduleCache::new_from_bank(&bank0));
         let bank_forks = BankForks::new_rw_arc(bank0);
         // The sending node must itself be staked, otherwise the peer_list
         // refresh publishes an empty set and never connects to the listener.
@@ -761,14 +879,18 @@ mod tests {
                 Some(spy_listener.1),
             )]))),
             Arc::new(MigrationStatus::post_migration_status()),
+            None,
         );
         (
             VotingService::new(
                 bls_receiver,
                 cluster_info.clone(),
                 egress,
-                leader_schedule_cache,
                 Arc::new(RwLock::new(None)),
+                Arc::new(LeaderScheduleCache::new_from_bank(
+                    &bank_forks.read().unwrap().root_bank(),
+                )),
+                bank_forks.read().unwrap().sharable_banks(),
             ),
             peer_list_service,
             validator_keypairs,
@@ -776,7 +898,7 @@ mod tests {
         )
     }
 
-    #[test_case(BLSOp::PushVote { vote: Arc::new(test_vote(Vote::new_skip_vote(5), 1, 0)) }, None)]
+    #[test_case(BLSOp::PushVote { created_at: Instant::now(), identity: Pubkey::default(), vote: Arc::new(test_vote(Vote::new_skip_vote(5), 1, 0)) }, None)]
     #[test_case(BLSOp::PushCertificates {
         certificates: vec![Arc::new(Certificate {
         cert_type: CertificateType::Skip(5),
@@ -789,14 +911,15 @@ mod tests {
         bitmap: Vec::new(),
     })))]
     #[test_case(BLSOp::RefreshVotes {
+        identity: Pubkey::default(),
         votes: vec![Arc::new(test_vote(Vote::new_skip_vote(6), 1, 0))],
     }, None)]
-    fn test_send_message(bls_op: BLSOp, expected_message: Option<ConsensusMessage>) {
+    fn test_send_message(mut bls_op: BLSOp, expected_message: Option<ConsensusMessage>) {
         agave_logger::setup();
 
         let expected_message = expected_message.unwrap_or_else(|| match &bls_op {
-            BLSOp::PushVote { vote } => ConsensusMessage::Vote((**vote).clone()),
-            BLSOp::RefreshVotes { votes } => ConsensusMessage::Vote((*votes[0]).clone()),
+            BLSOp::PushVote { vote, .. } => ConsensusMessage::Vote((**vote).clone()),
+            BLSOp::RefreshVotes { votes, .. } => ConsensusMessage::Vote((*votes[0]).clone()),
             _ => panic!("expected message is required for certificate operations"),
         });
 
@@ -809,6 +932,7 @@ mod tests {
         let (_spy_peer_list_sender, spy_peer_list_receiver) = watch::channel(Arc::new(PeerList {
             peers: HashMap::from([(client_pubkey, None)]),
             push_enabled: false,
+            upcoming_reward_leaders: HashSet::new(),
         }));
         let (endpoint, _egress, ingress_rx, listener_addr, rt) =
             spawn_endpoint(listener_kp, spy_peer_list_receiver);
@@ -818,9 +942,10 @@ mod tests {
         let (peer_list_sender, peer_list_receiver) = watch::channel(Arc::new(PeerList {
             peers: HashMap::new(),
             push_enabled: false,
+            upcoming_reward_leaders: HashSet::new(),
         }));
         let (client_endpoint, egress, _client_ingress_rx, _client_addr, client_rt) =
-            spawn_endpoint(client_kp, peer_list_receiver);
+            spawn_endpoint(client_kp.insecure_clone(), peer_list_receiver);
 
         let (bls_sender, bls_receiver) = unbounded();
         let (_voting_service, peer_list_service, _validator_keypairs, cluster_info) =
@@ -829,6 +954,7 @@ mod tests {
                 (listener_pubkey, listener_addr),
                 egress.clone(),
                 peer_list_sender,
+                client_kp,
             );
 
         // Wait for the peer_list-driven connection to land, broadcast disposable
@@ -847,6 +973,12 @@ mod tests {
             );
         }
 
+        match &mut bls_op {
+            BLSOp::PushVote { identity, .. } | BLSOp::RefreshVotes { identity, .. } => {
+                *identity = cluster_info.id()
+            }
+            _ => (),
+        }
         bls_sender.send(bls_op).expect("bls_sender.send");
 
         // The listener endpoint should receive the serialized VersionedWireConsensusMessage.

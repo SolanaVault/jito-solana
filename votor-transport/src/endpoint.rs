@@ -5,6 +5,7 @@ use {
         HANDSHAKE_WORKERS_PER_ENDPOINT, MAX_ALPENGLOW_VOTE_ACCOUNTS, MAX_ENDPOINTS,
         MAX_INFLIGHT_HANDSHAKES, PeerListReceiver,
         client::OutboundLoop,
+        delivery::OutboundMessage,
         error::Error,
         server::{AcceptLoop, InboundLoop},
         stats::ServerStats,
@@ -47,6 +48,8 @@ pub struct Datagram {
 pub enum EgressMessage {
     /// Send to every connected peer.
     Broadcast(Bytes),
+    /// A signed consensus message with local reward-delivery metadata.
+    Consensus(OutboundMessage),
     /// Send to a single peer over its existing connection (if any).
     Unicast { peer: Pubkey, message: Bytes },
 }
@@ -67,6 +70,7 @@ pub struct QuicDatagramEndpoint {
     /// Identity rotation sender kept here so we control when the channel closes.
     key_updater: Arc<KeyUpdateNotifier>,
     ban_sender: BanSender,
+    recovery: Arc<crate::recovery::PeerRecovery>,
     /// Inbound stats, exposed so integration tests can assert on them.
     #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub server_stats: Arc<ServerStats>,
@@ -75,6 +79,10 @@ pub struct QuicDatagramEndpoint {
 }
 
 impl QuicDatagramEndpoint {
+    pub fn recovery(&self) -> Arc<crate::recovery::PeerRecovery> {
+        self.recovery.clone()
+    }
+
     /// Spawns the inbound and outbound loops on `runtime`.
     ///
     /// `inbound_sockets` back the inbound (we-accept) direction and are
@@ -116,7 +124,7 @@ impl QuicDatagramEndpoint {
         let (ban_command_sender, ban_commands) = mpsc::channel(BAN_CHANNEL_CAPACITY);
         let ban_sender = BanSender(ban_command_sender);
         let (key_updater, client_key_updates, server_key_updates) =
-            KeyUpdateNotifier::make_with_listeners();
+            KeyUpdateNotifier::make_with_listeners(keypair);
         let key_updater = Arc::new(key_updater);
         let local_pubkey = keypair.pubkey();
 
@@ -158,6 +166,7 @@ impl QuicDatagramEndpoint {
             cancel.clone(),
             max_datagrams_per_second_per_peer,
         );
+        let recovery = outbound.recovery.clone();
         task_handles.spawn_on(outbound.run(), runtime);
 
         // Inbound event channel allows the accept loops to forward authenticated
@@ -213,6 +222,7 @@ impl QuicDatagramEndpoint {
         let endpoint = Self {
             cancel,
             task_handles,
+            recovery,
             key_updater,
             ban_sender,
             #[cfg(any(test, feature = "dev-context-only-utils"))]
@@ -293,9 +303,12 @@ pub struct KeyUpdateNotifier {
 impl KeyUpdateNotifier {
     /// Builds the notifier together with the listener for each transport loop.
     /// The only place listeners are made, so we know there can be only 2.
-    pub(crate) fn make_with_listeners() -> (Self, KeyUpdateListener, KeyUpdateListener) {
-        // The initial value is never observed.
-        let (sender, _receiver) = watch::channel(Keypair::new_from_array([0; 32]));
+    pub(crate) fn make_with_listeners(
+        keypair: &Keypair,
+    ) -> (Self, KeyUpdateListener, KeyUpdateListener) {
+        // Outbound admission checks the latest published identity even before
+        // the change notification has been processed by the control loop.
+        let (sender, _receiver) = watch::channel(keypair.insecure_clone());
         // The bound is 2 because each loop acknowledges exactly once per update.
         let (ack_sender, acks) = bounded(2);
         let notifier = Self {
@@ -424,7 +437,7 @@ mod tests {
         solana_pubkey::Pubkey,
         solana_tls_utils::NotifyKeyUpdate,
         std::{
-            collections::HashMap,
+            collections::{HashMap, HashSet},
             iter::once,
             net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
             sync::{
@@ -497,6 +510,7 @@ mod tests {
                 .send(Arc::new(PeerList {
                     peers,
                     push_enabled,
+                    upcoming_reward_leaders: HashSet::new(),
                 }))
                 .expect("peer_list receiver alive");
         }
@@ -532,6 +546,7 @@ mod tests {
             let (peer_list_sender, peer_list_receiver) = watch::channel(Arc::new(PeerList {
                 peers: peer_list,
                 push_enabled: true,
+                upcoming_reward_leaders: HashSet::new(),
             }));
             let (egress, endpoint) = QuicDatagramEndpoint::spawn(
                 rt.handle(),

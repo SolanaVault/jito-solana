@@ -10,6 +10,23 @@ use {
 /// Counters for the outbound (we-connect, send-only) direction.
 #[derive(Default)]
 pub struct ClientStats {
+    pub(crate) egress_queue_us_max: AtomicU64,
+    pub(crate) vote_prepare_us_max: AtomicU64,
+    pub(crate) reward_age_us_max: AtomicU64,
+    pub(crate) stale_identity_dropped: AtomicU64,
+    pub(crate) send_rate_limited: AtomicU64,
+    pub(crate) send_fresh_over_budget: AtomicU64,
+    pub(crate) send_buffer_pressure: AtomicU64,
+    pub(crate) reward_queued: AtomicU64,
+    pub(crate) reward_initial_sent: AtomicU64,
+    pub(crate) reward_retries_sent: AtomicU64,
+    pub(crate) reward_no_connection: AtomicU64,
+    pub(crate) reward_retry_deferred: AtomicU64,
+    pub(crate) reward_expired: AtomicU64,
+    pub(crate) reward_expired_unsent: AtomicU64,
+    pub(crate) reward_cancelled: AtomicU64,
+    pub(crate) reward_retry_limit: AtomicU64,
+    pub(crate) reward_cache_evicted: AtomicU64,
     /// High-water mark of live connections over the reporting period.
     pub(crate) peak_connections: AtomicU64,
     /// Datagrams successfully handed to quinn for transmission.
@@ -166,6 +183,24 @@ impl ClientStats {
         // Snapshot and reset every counter unconditionally, *before* `datapoint_info!`
         // so we do not end up with huge values here when operator changes log level.
         let connections_peak = take_peak(&self.peak_connections, live_connections);
+        let egress_queue_us_max = swap(&self.egress_queue_us_max);
+        let vote_prepare_us_max = swap(&self.vote_prepare_us_max);
+        let reward_age_us_max = swap(&self.reward_age_us_max);
+        let stale_identity_dropped = swap(&self.stale_identity_dropped);
+        let send_rate_limited = swap(&self.send_rate_limited);
+        let send_fresh_over_budget = swap(&self.send_fresh_over_budget);
+        let send_buffer_pressure = swap(&self.send_buffer_pressure);
+        let reward_queued = swap(&self.reward_queued);
+        let reward_initial_sent = swap(&self.reward_initial_sent);
+        let reward_retries_sent = swap(&self.reward_retries_sent);
+        let reward_no_connection = swap(&self.reward_no_connection);
+        let reward_retry_deferred = swap(&self.reward_retry_deferred);
+        let reward_expired = swap(&self.reward_expired);
+        let reward_expired_unsent = swap(&self.reward_expired_unsent);
+        let reward_cancelled = swap(&self.reward_cancelled);
+        let reward_retry_limit = swap(&self.reward_retry_limit);
+        let reward_cache_evicted = swap(&self.reward_cache_evicted);
+
         let datagrams_sent = swap(&self.datagrams_sent);
         let unicast_dropped_no_connection = swap(&self.unicast_dropped_no_connection);
         let connect_failed = swap(&self.connect_failed);
@@ -177,6 +212,23 @@ impl ClientStats {
         let connection_closed_identity_changed = swap(&self.connection_closed_identity_changed);
         datapoint_info!(
             "votor_datagram_client",
+            ("egress_queue_us_max", egress_queue_us_max, i64),
+            ("vote_prepare_us_max", vote_prepare_us_max, i64),
+            ("reward_age_us_max", reward_age_us_max, i64),
+            ("stale_identity_dropped", stale_identity_dropped, i64),
+            ("send_rate_limited", send_rate_limited, i64),
+            ("send_fresh_over_budget", send_fresh_over_budget, i64),
+            ("send_buffer_pressure", send_buffer_pressure, i64),
+            ("reward_queued", reward_queued, i64),
+            ("reward_initial_sent", reward_initial_sent, i64),
+            ("reward_retries_sent", reward_retries_sent, i64),
+            ("reward_no_connection", reward_no_connection, i64),
+            ("reward_retry_deferred", reward_retry_deferred, i64),
+            ("reward_expired", reward_expired, i64),
+            ("reward_expired_unsent", reward_expired_unsent, i64),
+            ("reward_cancelled", reward_cancelled, i64),
+            ("reward_retry_limit", reward_retry_limit, i64),
+            ("reward_cache_evicted", reward_cache_evicted, i64),
             ("connections_peak", connections_peak, i64),
             ("datagrams_sent", datagrams_sent, i64),
             (

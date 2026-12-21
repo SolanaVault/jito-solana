@@ -117,6 +117,7 @@ pub struct BytesTxPacket {
     dst_addrs: XdpAddrs,
     ecn: Option<EcnCodepoint>,
     allow_mtu_overflow: bool,
+    duplicate_public: bool,
     payload: Bytes,
 }
 
@@ -136,6 +137,7 @@ impl BytesTxPacket {
             dst_addrs: dst_addrs.into(),
             ecn,
             allow_mtu_overflow: false,
+            duplicate_public: false,
             payload,
         }
     }
@@ -200,12 +202,17 @@ impl TxPacket for BytesTxPacket {
     fn allow_mtu_overflow(&self) -> bool {
         self.allow_mtu_overflow
     }
+
+    fn duplicate_public(&self) -> bool {
+        self.duplicate_public
+    }
 }
 
 #[derive(Clone)]
 pub struct XdpSender {
     #[cfg(target_os = "linux")]
     senders: Vec<tx_loop::TxSender<BytesTxPacket>>,
+    duplicate_public: bool,
 }
 
 pub enum XdpAddrs {
@@ -245,6 +252,14 @@ impl AsRef<[SocketAddr]> for XdpAddrs {
 }
 
 impl XdpSender {
+    /// Copy GRE-routed packets onto the public default route as well. Applied after QUIC
+    /// packetization, this includes handshakes and preserves QUIC duplicate suppression.
+    /// Only enable this on the Votor sender, not the shared transmitter.
+    pub fn with_public_duplication(mut self, enabled: bool) -> Self {
+        self.duplicate_public = enabled;
+        self
+    }
+
     /// Validate positions for a sender subset before an `XdpSender` is available.
     pub fn validate_subset_positions(
         positions: &[usize],
@@ -286,6 +301,7 @@ impl XdpSender {
 
         Ok(XdpSender {
             senders: positions.iter().map(|&i| self.senders[i].clone()).collect(),
+            duplicate_public: self.duplicate_public,
         })
     }
 
@@ -305,6 +321,8 @@ impl XdpSender {
     ) -> Result<(), TrySendError<BytesTxPacket>> {
         #[cfg(target_os = "linux")]
         {
+            let mut packet = packet;
+            packet.duplicate_public = self.duplicate_public;
             let idx = sender_index
                 .checked_rem(self.senders.len())
                 .expect("XdpSender::senders should not be empty");
@@ -386,6 +404,7 @@ pub struct TransmitterBuilder {
     neighbors: NeighborsObserver,
     neighbors_monitor_handle: thread::JoinHandle<()>,
     route_monitor_handle: thread::JoinHandle<()>,
+    exit: Arc<AtomicBool>,
 }
 
 impl TransmitterBuilder {
@@ -527,7 +546,7 @@ impl TransmitterBuilder {
             },
         );
         let (neighbors_monitor_handle, neighbors) =
-            NeighborsRefresher::start(exit, neighbor_intervals, || {
+            NeighborsRefresher::start(exit.clone(), neighbor_intervals, || {
                 retain_cap_net_admin();
                 info!("neighbors thread started");
             })
@@ -541,6 +560,7 @@ impl TransmitterBuilder {
             neighbors,
             neighbors_monitor_handle,
             route_monitor_handle,
+            exit,
         })
     }
 
@@ -554,7 +574,12 @@ impl TransmitterBuilder {
 
     #[cfg(not(target_os = "linux"))]
     pub fn build(self) -> (Transmitter, XdpSender) {
-        (Transmitter { threads: vec![] }, XdpSender {})
+        (
+            Transmitter { threads: vec![] },
+            XdpSender {
+                duplicate_public: false,
+            },
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -569,6 +594,7 @@ impl TransmitterBuilder {
             neighbors,
             neighbors_monitor_handle,
             route_monitor_handle,
+            exit,
         } = self;
 
         let drop_queue = Arc::new(ArrayQueue::new(DROP_CHANNEL_CAP));
@@ -606,6 +632,7 @@ impl TransmitterBuilder {
             let drop_queue = Arc::clone(&drop_queue);
             let atomic_router = Arc::clone(&atomic_router);
             let mut neighbors = neighbors.clone();
+            let exit = Arc::clone(&exit);
             threads.push(
                 Builder::new()
                     .name(format!("solTransmIO{i:02}"))
@@ -617,7 +644,10 @@ impl TransmitterBuilder {
                                     drop(item);
                                 }
                             },
-                            move |ip| route(ip, &atomic_router.load(), &mut neighbors),
+                            move |ip, duplicate_public| {
+                                routes(ip, duplicate_public, &atomic_router.load(), &mut neighbors)
+                            },
+                            exit,
                         )
                     })
                     .unwrap(),
@@ -625,22 +655,39 @@ impl TransmitterBuilder {
             senders.push(sender);
         }
 
-        (Transmitter { threads }, XdpSender { senders })
+        (
+            Transmitter { threads },
+            XdpSender {
+                senders,
+                duplicate_public: false,
+            },
+        )
     }
 }
 
 #[cfg(target_os = "linux")]
-fn route(
+fn routes(
     ip: &IpAddr,
+    duplicate_public: bool,
     router: &Router,
     neighbors: &mut NeighborsObserver,
-) -> Option<crate::route::NextHop> {
+) -> [Option<crate::route::NextHop>; 2] {
     let IpAddr::V4(ip) = ip else {
-        return None;
+        return [None, None];
     };
 
-    let next_hop = router.route_v4(*ip).ok()?;
-    if next_hop.neigh_requires_refresh {
+    let Some(normal) = router.route_v4(*ip).ok() else {
+        return [None, None];
+    };
+    let public = duplicate_public
+        .then(|| router.public_duplicate_v4(*ip, &normal))
+        .flatten();
+    let routes = [Some(normal), public];
+    for next_hop in routes
+        .iter()
+        .flatten()
+        .filter(|hop| hop.neigh_requires_refresh)
+    {
         if let Some(gre) = next_hop.gre.as_ref() {
             neighbors.observe(
                 gre.underlay_if_index,
@@ -649,12 +696,12 @@ fn route(
             );
         } else {
             let IpAddr::V4(neighbor_ip) = next_hop.ip_addr else {
-                return None;
+                continue;
             };
             neighbors.observe(next_hop.if_index, neighbor_ip, next_hop.mac_addr.is_some());
         }
     }
-    Some(next_hop)
+    routes
 }
 
 impl Transmitter {
@@ -820,7 +867,13 @@ mod tests {
     /// The receivers are returned so they stay connected for the lifetime of the test.
     fn sender_with_receivers(sender_count: usize) -> (XdpSender, Vec<TxReceiver<BytesTxPacket>>) {
         let (senders, receivers) = (0..sender_count).map(|_| tx_loop::channel(1)).unzip();
-        (XdpSender { senders }, receivers)
+        (
+            XdpSender {
+                senders,
+                duplicate_public: false,
+            },
+            receivers,
+        )
     }
 
     fn packet() -> BytesTxPacket {
@@ -863,5 +916,26 @@ mod tests {
         assert!(receivers[2].try_recv().is_ok());
         assert!(receivers[0].try_recv().is_ok());
         assert!(matches!(receivers[1].try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn public_duplication_is_scoped_to_the_enabled_sender() {
+        let (sender, receivers) = sender_with_receivers(1);
+        let duplicate_sender = sender.clone().with_public_duplication(true);
+        let subset = duplicate_sender.subset(&[0]).unwrap();
+
+        // The socket's first handshake packet and later data take this same opaque path.
+        for sender in [&duplicate_sender, &subset] {
+            sender.try_send(0, packet()).unwrap();
+            assert!(receivers[0].try_recv().unwrap().duplicate_public());
+        }
+        sender.try_send(0, packet()).unwrap();
+        assert!(!receivers[0].try_recv().unwrap().duplicate_public());
+
+        duplicate_sender
+            .with_public_duplication(false)
+            .try_send(0, packet())
+            .unwrap();
+        assert!(!receivers[0].try_recv().unwrap().duplicate_public());
     }
 }

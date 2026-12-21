@@ -145,6 +145,12 @@ pub fn main() {
         ("set-shred-retransmit-receiver-address", Some(subcommand_matches)) => {
             commands::shred::execute(subcommand_matches, &ledger_path, true)
         }
+        ("set-shred-retransmit-receiver-address-fast", Some(subcommand_matches)) => {
+            commands::shred::set_shred_retransmit_receiver_fast_execute(
+                subcommand_matches,
+                &ledger_path,
+            )
+        }
         _ => unreachable!(),
     }
     .unwrap_or_else(|err| {

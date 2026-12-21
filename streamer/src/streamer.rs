@@ -196,14 +196,19 @@ impl StreamerReceiveStats {
 
 pub type Result<T> = std::result::Result<T, StreamerError>;
 
-fn recv_loop<P: SocketProvider>(
+fn recv_loop<P, F>(
     provider: &mut P,
     exit: &AtomicBool,
     packet_batch_sender: &impl ChannelSend<PacketBatch>,
     stats: &StreamerReceiveStats,
     coalesce: Option<Duration>,
     is_staked_service: bool,
-) -> Result<()> {
+    packet_chunk_handler: &mut F,
+) -> Result<()>
+where
+    P: SocketProvider,
+    F: FnMut(&[BytesPacket]),
+{
     fn setup_socket(socket: &UdpSocket) -> Result<()> {
         // Non-unix implementation may block indefinitely due to its lack of polling support,
         // so we set a read timeout to avoid blocking indefinitely.
@@ -235,10 +240,22 @@ fn recv_loop<P: SocketProvider>(
             }
 
             #[cfg(unix)]
-            let result =
-                packet::recv_from(&mut packet_batch, socket, coalesce, &mut poll_fd, &mut pool);
+            let result = packet::recv_from_with_packet_chunk_handler(
+                &mut packet_batch,
+                socket,
+                coalesce,
+                &mut poll_fd,
+                &mut pool,
+                packet_chunk_handler,
+            );
             #[cfg(not(unix))]
-            let result = packet::recv_from(&mut packet_batch, socket, coalesce, &mut pool);
+            let result = packet::recv_from_with_packet_chunk_handler(
+                &mut packet_batch,
+                socket,
+                coalesce,
+                &mut pool,
+                packet_chunk_handler,
+            );
 
             if let Ok(len) = result {
                 if len > 0 {
@@ -296,6 +313,32 @@ pub fn receiver(
     coalesce: Option<Duration>,
     is_staked_service: bool,
 ) -> JoinHandle<()> {
+    receiver_with_packet_chunk_handler(
+        thread_name,
+        socket,
+        exit,
+        packet_batch_sender,
+        stats,
+        coalesce,
+        is_staked_service,
+        |_: &[BytesPacket]| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn receiver_with_packet_chunk_handler<F>(
+    thread_name: String,
+    socket: Arc<UdpSocket>,
+    exit: Arc<AtomicBool>,
+    packet_batch_sender: impl ChannelSend<PacketBatch>,
+    stats: Arc<StreamerReceiveStats>,
+    coalesce: Option<Duration>,
+    is_staked_service: bool,
+    mut packet_chunk_handler: F,
+) -> JoinHandle<()>
+where
+    F: FnMut(&[BytesPacket]) + Send + 'static,
+{
     Builder::new()
         .name(thread_name)
         .spawn(move || {
@@ -307,6 +350,7 @@ pub fn receiver(
                 &stats,
                 coalesce,
                 is_staked_service,
+                &mut packet_chunk_handler,
             );
         })
         .unwrap()
@@ -327,6 +371,7 @@ pub fn receiver_atomic(
         .name(thread_name)
         .spawn(move || {
             let mut provider = MultihomedSocketProvider::new(sockets, bind_ip_addrs);
+            let mut packet_chunk_handler = |_: &[BytesPacket]| {};
             let _ = recv_loop(
                 &mut provider,
                 &exit,
@@ -334,6 +379,7 @@ pub fn receiver_atomic(
                 &stats,
                 coalesce,
                 is_staked_service,
+                &mut packet_chunk_handler,
             );
         })
         .unwrap()
@@ -580,7 +626,7 @@ mod test {
         crate::{
             packet::{BytesPacket, BytesPacketBatch, Meta, PACKET_DATA_SIZE},
             sendmmsg::batch_send,
-            streamer::receiver,
+            streamer::{receiver, receiver_with_packet_chunk_handler},
         },
         crossbeam_channel::bounded,
         solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
@@ -628,6 +674,47 @@ mod test {
     fn streamer_debug() {
         write!(io::sink(), "{:?}", BytesPacketBatch::default()).unwrap();
     }
+
+    #[test]
+    fn receiver_packet_chunk_handler_runs_before_coalescing_finishes() {
+        let read = bind_to_localhost_unique().expect("should bind reader");
+        let addr = read.local_addr().unwrap();
+        let send = bind_to_localhost_unique().expect("should bind sender");
+        let exit = Arc::new(AtomicBool::new(false));
+        let (packet_sender, packet_receiver) = bounded(8);
+        let (callback_sender, callback_receiver) = bounded(8);
+        let stats = Arc::new(StreamerReceiveStats::new("test_chunk_handler"));
+        let receiver_thread = receiver_with_packet_chunk_handler(
+            "solRcvrChunkHandlerTest".to_string(),
+            Arc::new(read),
+            exit.clone(),
+            packet_sender,
+            stats,
+            Some(Duration::from_millis(250)),
+            false,
+            move |packets| {
+                callback_sender.send(packets.len()).unwrap();
+            },
+        );
+
+        send.send_to(&[42], addr).unwrap();
+        assert_eq!(
+            callback_receiver.recv_timeout(Duration::from_secs(1)),
+            Ok(1),
+        );
+        assert!(packet_receiver.try_recv().is_err());
+        assert_eq!(
+            packet_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .len(),
+            1,
+        );
+
+        exit.store(true, Ordering::Relaxed);
+        receiver_thread.join().unwrap();
+    }
+
     #[test]
     fn streamer_send_test() {
         let read = bind_to_localhost_unique().expect("should bind reader");

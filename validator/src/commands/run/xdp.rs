@@ -18,6 +18,7 @@ use {
 pub(super) fn build_xdp_transmit_setup(
     mut xdp_config: XdpConfig,
     bind_addresses: &BindIpAddrs,
+    votor_duplicate_public: bool,
     exit: Arc<AtomicBool>,
 ) -> Result<(XdpTransmitSetup, XdpNetworkConfigReport), String> {
     let device = if let Some(interface) = xdp_config.interface.as_ref() {
@@ -35,6 +36,9 @@ pub(super) fn build_xdp_transmit_setup(
     xdp_config.interface = Some(xdp_interface.clone());
     let zero_copy = xdp_config.zero_copy;
     let src_ip = resolve_xdp_source_ip(bind_addresses.active(), &xdp_interface)?;
+    if votor_duplicate_public {
+        log::info!("Votor XDP public packet duplication enabled (including QUIC handshakes)");
+    }
     let transmitter_builder = TransmitterBuilder::new(xdp_config, exit)
         .map_err(|err| format!("failed to create XDP transmitter on {xdp_interface}: {err}"))?;
     // Nothing can express per-component queue assignments yet, so every
@@ -50,6 +54,7 @@ pub(super) fn build_xdp_transmit_setup(
                 repair: Some(all_positions.clone()),
                 gossip: Some(all_positions.clone()),
                 votor: Some(all_positions),
+                votor_duplicate_public,
             },
         },
         XdpNetworkConfigReport {
@@ -131,6 +136,7 @@ mod xdp_tests {
             ),
             &BindIpAddrs::new(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))])
                 .expect("a single specified IPv4 bind address should be valid"),
+            false,
             Arc::new(AtomicBool::new(false)),
         );
         let error = result

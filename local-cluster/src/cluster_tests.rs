@@ -649,6 +649,7 @@ pub fn start_datagram_listener_for_alpenglow_votor(
     let (peer_list_sender, peer_list_receiver) = tokio::sync::watch::channel(Arc::new(PeerList {
         peers,
         push_enabled: false,
+        upcoming_reward_leaders: HashSet::new(),
     }));
     // We want the sender to stay alive so the endpoint does not exit prematurely.
     Box::leak(Box::new(peer_list_sender));

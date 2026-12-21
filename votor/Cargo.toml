@@ -45,6 +45,8 @@ derive_more = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
+reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"] }
+serde_json = { workspace = true }
 smallvec = { workspace = true }
 solana-bls-signatures = { workspace = true, features = ["solana-signer-derive"] }
 solana-clock = { workspace = true }
@@ -71,6 +73,7 @@ solana-transaction = { workspace = true }
 solana-validator-exit = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
+tokio-util = { workspace = true }
 wincode = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]

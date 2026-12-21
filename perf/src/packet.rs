@@ -215,6 +215,22 @@ impl DerefMut for PacketBatch {
 }
 
 impl PacketBatch {
+    pub fn remove_discarded_packets(&mut self) -> usize {
+        let original_len = self.len();
+        match self {
+            Self::Bytes(batch) => {
+                batch.retain(|packet| !packet.meta().discard());
+            }
+            Self::Single(packet) => {
+                if packet.meta().discard() {
+                    *self = Self::Bytes(BytesPacketBatch::new());
+                    return 1;
+                }
+            }
+        }
+        original_len.saturating_sub(self.len())
+    }
+
     pub fn par_iter(&self) -> rayon::slice::Iter<'_, BytesPacket> {
         (**self).par_iter()
     }
@@ -369,6 +385,41 @@ mod tests {
         super::*, solana_hash::Hash, solana_keypair::Keypair, solana_signer::Signer,
         solana_system_transaction::transfer,
     };
+
+    fn test_bytes_packet(size: usize, discard: bool) -> BytesPacket {
+        let mut meta = Meta::default();
+        meta.size = size;
+        meta.set_discard(discard);
+        BytesPacket::new(Bytes::from(vec![0u8; size]), meta)
+    }
+
+    #[test]
+    fn test_remove_discarded_packets_bytes_batch() {
+        let mut batch = PacketBatch::Bytes(BytesPacketBatch::from(vec![
+            test_bytes_packet(1, true),
+            test_bytes_packet(2, false),
+            test_bytes_packet(3, false),
+        ]));
+
+        assert_eq!(batch.remove_discarded_packets(), 1);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch.get(0).unwrap().meta().size, 2);
+        assert_eq!(batch.get(1).unwrap().meta().size, 3);
+        assert!(batch.iter().all(|packet| !packet.meta().discard()));
+    }
+
+    #[test]
+    fn test_remove_discarded_packets_single_batch() {
+        let mut batch = PacketBatch::Single(test_bytes_packet(1, false));
+        assert_eq!(batch.remove_discarded_packets(), 0);
+        assert_eq!(batch.len(), 1);
+        assert!(!batch.is_empty());
+
+        let mut batch = PacketBatch::Single(test_bytes_packet(1, true));
+        assert_eq!(batch.remove_discarded_packets(), 1);
+        assert_eq!(batch.len(), 0);
+        assert!(batch.is_empty());
+    }
 
     #[test]
     fn test_to_packet_batches() {

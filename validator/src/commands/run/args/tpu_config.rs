@@ -230,15 +230,19 @@ mod tests {
 
     #[test]
     fn test_thread_counts() {
+        // The CLI caps each thread count at the number of available CPUs.
+        let cpus = num_cpus::get();
+        let [receive, forward, vote, sigverify] =
+            [1usize, 2, 3, 4].map(|count| count.min(cpus).to_string());
         let (num_threads, config) = new_test_config(&[
             "--tpu-transaction-receive-threads",
-            "2",
+            &receive,
             "--tpu-transaction-forward-receive-threads",
-            "3",
+            &forward,
             "--tpu-vote-transaction-receive-threads",
-            "4",
+            &vote,
             "--tpu-sigverify-threads",
-            "5",
+            &sigverify,
         ]);
         assert_eq!(
             config

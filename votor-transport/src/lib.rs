@@ -1,6 +1,8 @@
 #![cfg(feature = "agave-unstable-api")]
 
+pub mod delivery;
 pub mod error;
+pub mod recovery;
 
 pub(crate) mod client;
 pub(crate) use error::close_codes;
@@ -11,7 +13,12 @@ pub(crate) mod transport;
 
 use {
     solana_pubkey::Pubkey,
-    std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration},
+    std::{
+        collections::{HashMap, HashSet},
+        net::SocketAddr,
+        sync::Arc,
+        time::Duration,
+    },
     tokio::sync::watch,
 };
 
@@ -21,6 +28,8 @@ pub struct PeerList {
     pub peers: HashMap<Pubkey, Option<SocketAddr>>,
     /// Whether we open outbound connections.
     pub push_enabled: bool,
+    /// Near-term reward recipients eligible for recovery on handshake timeout.
+    pub upcoming_reward_leaders: HashSet<Pubkey>,
 }
 
 /// Readers can clone the Arc and release the watch lock immediately.

@@ -367,6 +367,13 @@ pub trait AdminRpc {
         meta: Self::Metadata,
         addr: String,
     ) -> Result<()>;
+
+    #[rpc(meta, name = "setShredRetransmitReceiverAddressFast")]
+    fn set_shred_retransmit_receiver_address_fast(
+        &self,
+        meta: Self::Metadata,
+        addr: String,
+    ) -> Result<()>;
 }
 
 pub struct AdminRpcImpl;
@@ -785,6 +792,19 @@ impl AdminRpc for AdminRpcImpl {
             &addr,
             "shred retransmit receiver",
             |post_init| &post_init.shred_retransmit_receiver_addresses,
+        )
+    }
+
+    fn set_shred_retransmit_receiver_address_fast(
+        &self,
+        meta: Self::Metadata,
+        addr: String,
+    ) -> Result<()> {
+        AdminRpcImpl::set_shred_receiver_addresses(
+            meta,
+            &addr,
+            "fast shred retransmit receiver",
+            |post_init| &post_init.shred_retransmit_receiver_addresses_fast,
         )
     }
 
@@ -1453,6 +1473,7 @@ mod tests {
             let shred_receiver_addresses =
                 Arc::new(ArcSwap::from_pointee(ShredReceiverAddresses::new()));
             let shred_retransmit_receiver_addresses = Arc::new(ArcSwap::default());
+            let shred_retransmit_receiver_addresses_fast = Arc::new(ArcSwap::default());
             let meta = AdminRpcRequestMetadata {
                 rpc_addr: None,
                 start_time: SystemTime::now(),
@@ -1484,6 +1505,7 @@ mod tests {
                     relayer_config,
                     shred_receiver_addresses,
                     shred_retransmit_receiver_addresses,
+                    shred_retransmit_receiver_addresses_fast,
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
                 rpc_to_plugin_manager_sender: None,
@@ -1495,6 +1517,52 @@ mod tests {
 
             Self { io, meta }
         }
+    }
+
+    #[test]
+    fn test_set_shred_retransmit_receiver_address_fast() {
+        let rpc = RpcHandler::_start();
+        let receiver_addresses = rpc
+            .meta
+            .post_init
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .shred_retransmit_receiver_addresses_fast
+            .clone();
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"setShredRetransmitReceiverAddressFast","params":["127.0.0.1:9001,127.0.0.1:9002"]}"#;
+        let response = rpc
+            .io
+            .handle_request_sync(request, rpc.meta.clone())
+            .expect("actual response");
+        let response: Value = serde_json::from_str(&response).expect("valid JSON response");
+
+        assert!(response.get("error").is_none());
+        assert_eq!(response["result"], Value::Null);
+        let expected = [
+            "127.0.0.1:9001".parse().unwrap(),
+            "127.0.0.1:9002".parse().unwrap(),
+        ];
+        assert_eq!(receiver_addresses.load().as_slice(), &expected);
+
+        let request = r#"{"jsonrpc":"2.0","id":2,"method":"setShredRetransmitReceiverAddressFast","params":["[::1]:9003"]}"#;
+        let response = rpc
+            .io
+            .handle_request_sync(request, rpc.meta.clone())
+            .expect("actual response");
+        let response: Value = serde_json::from_str(&response).expect("valid JSON response");
+        assert!(response["error"].is_object());
+        assert_eq!(receiver_addresses.load().as_slice(), &expected);
+
+        let request = r#"{"jsonrpc":"2.0","id":3,"method":"setShredRetransmitReceiverAddressFast","params":[""]}"#;
+        let response = rpc
+            .io
+            .handle_request_sync(request, rpc.meta.clone())
+            .expect("actual response");
+        let response: Value = serde_json::from_str(&response).expect("valid JSON response");
+        assert!(response.get("error").is_none());
+        assert!(receiver_addresses.load().is_empty());
     }
 
     fn new_bank_forks_with_config(

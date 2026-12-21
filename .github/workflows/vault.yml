@@ -1,0 +1,40 @@
+name: Vault validator
+
+on:
+  push:
+    branches:
+      - "vault/*"
+
+permissions:
+  contents: read
+
+jobs:
+  validator:
+    if: github.repository == 'SolanaVault/jito-solana'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libssl-dev libudev-dev pkg-config protobuf-compiler
+      - name: Check workspace lockfiles
+        run: |
+          for manifest in Cargo.toml dev-bins/Cargo.toml programs/sbf/Cargo.toml; do
+            cargo metadata --locked --format-version 1 --manifest-path "$manifest" > /dev/null
+          done
+      - name: Test validator, scheduler and IPC
+        run: cargo test --locked -p agave-validator -p solana-core -p vault-mev --features agave-unstable-api --lib
+      - name: Test bundle handoff
+        run: cargo test --locked -p solana-core --features agave-unstable-api,dev-context-only-utils --test bam_connection
+      - name: Test account discovery
+        run: cargo test --locked -p solana-accounts-db -p solana-rpc --features agave-unstable-api --lib -- vault_program bulk_lane
+      - name: Test Geyser plugin ownership and lifecycle
+        run: cargo test --locked -p agave-geyser-plugin-host -p solana-geyser-plugin-manager --features agave-unstable-api

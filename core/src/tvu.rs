@@ -119,6 +119,7 @@ pub struct Tvu {
     voting_service: VotingService,
     bls_voting_service: BLSVotingService,
     peer_list_service: PeerListService,
+    endpoint_recovery_service: agave_votor::endpoint_recovery::EndpointRecoveryService,
     warm_quic_cache_service: Option<WarmQuicCacheService>,
     drop_bank_service: DropBankService,
     duplicate_shred_listener: DuplicateShredListener,
@@ -254,6 +255,7 @@ impl Tvu {
         votor_init: AlpenglowInitializationState,
         reward_aggregates_sender: Sender<RewardInput>,
         shred_receivers: solana_turbine::ShredReceivers,
+        fast_shred_receiver_addresses: Arc<ArcSwap<solana_turbine::ShredReceiverAddresses>>,
     ) -> Result<Self, String> {
         let migration_status = bank_forks.read().unwrap().migration_status();
 
@@ -317,6 +319,7 @@ impl Tvu {
             watch::channel(Arc::new(PeerList {
                 peers: HashMap::new(),
                 push_enabled: false,
+                upcoming_reward_leaders: HashSet::new(),
             }));
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let peer_list_service = PeerListService::new(
@@ -325,6 +328,7 @@ impl Tvu {
             sharable_banks.clone(),
             votor_peer_overrides,
             migration_status.clone(),
+            Some((leader_schedule_cache.clone(), alpenglow_slot_clock.clone())),
         );
         let (votor_egress, endpoint) = QuicDatagramEndpoint::spawn(
             &votor_rt_handle,
@@ -332,10 +336,10 @@ impl Tvu {
             votor_server_sockets,
             votor_client_socket,
             votor_ingress_sender,
-            votor_peer_list_receiver,
+            votor_peer_list_receiver.clone(),
             *cluster_info.socket_addr_space(),
             votor_rate_limit_pps(),
-            cancel,
+            cancel.clone(),
         )
         .map_err(|e| format!("alpenglow endpoint: {e:?}"))?;
         {
@@ -348,6 +352,13 @@ impl Tvu {
                 peer_list_service.key_updater(),
             );
         }
+        let endpoint_recovery_service =
+            agave_votor::endpoint_recovery::EndpointRecoveryService::new(
+                cluster_info.clone(),
+                endpoint.recovery(),
+                votor_peer_list_receiver,
+                cancel.clone(),
+            );
         let votor_ban_sender = endpoint.ban_sender();
         let bls_sigverifier = bls_sigverifier::spawn_service(
             exit.clone(),
@@ -381,6 +392,7 @@ impl Tvu {
             fetch_sockets,
             repair_socket.clone(),
             fetch_sender,
+            fast_shred_receiver_addresses,
             tvu_config.shred_version,
             bank_forks.clone(),
             cluster_info.clone(),
@@ -625,8 +637,9 @@ impl Tvu {
             bls_receiver,
             cluster_info.clone(),
             votor_egress,
-            leader_schedule_cache.clone(),
             highest_finalized,
+            leader_schedule_cache.clone(),
+            bank_forks.read().unwrap().sharable_banks(),
         );
 
         let warm_quic_cache_service =
@@ -673,6 +686,7 @@ impl Tvu {
             voting_service,
             bls_voting_service,
             peer_list_service,
+            endpoint_recovery_service,
             warm_quic_cache_service,
             drop_bank_service,
             duplicate_shred_listener,
@@ -711,6 +725,7 @@ impl Tvu {
             });
         }
         // peer_list_service must be joined after votor_transport_endpoint.
+        self.endpoint_recovery_service.join()?;
         self.peer_list_service.join()?;
         self.bls_sigverifier.join()?;
         self.votor.join()?;
@@ -932,6 +947,7 @@ pub mod tests {
             },
             reward_vote_aggregates_sender,
             solana_turbine::ShredReceivers::default(),
+            Arc::default(),
         )
         .expect("assume success");
         exit.store(true, Ordering::Relaxed);
